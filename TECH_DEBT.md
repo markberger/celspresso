@@ -230,6 +230,14 @@ formatted into the `MM DD YY` boxes that forms use. The timestamp accessors
 
 ## API surface
 
+### Errors don't pickle
+
+`CelEvaluationError`, `_CompileFailure` and the table errors built on them
+(`TableRowError`, `NoRowMatches`) don't round-trip through `pickle`: their
+`__init__` takes more arguments than `args` holds. That matters once rules are
+checked in worker processes (multiprocessing, celery). Fix at the base with
+`__reduce__`.
+
 ### Rule-file rough edges around tables
 - A quoted dotted rule name (`[rules."a.b"]`) is reported on the `[rules]` header's line:
   `_toml_line` splits on `.` and ignores the quotes.

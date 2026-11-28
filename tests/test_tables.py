@@ -232,7 +232,7 @@ def test_failing_results_and_conditions_name_the_row() -> None:
     assert kinds(r) == ["may_error"], str(r)
 
 
-def test_require_problems_show_once_no_row_matches_is_fixed() -> None:
+def test_must_allow_problems_show_once_no_row_matches_is_fixed() -> None:
     # without a default, inputs no row matches are reported as no_match only: the rule's own
     # checks assume some row matches, so too_narrow hides behind the gap
     t = X.decision_table([("x > 0", "true")])
@@ -315,3 +315,40 @@ def test_a_value_table_checks_its_structure_without_a_spec() -> None:
     assert X.decision_table([("x > 0", "x"), ("x <= 0", "0")]).check().ok
     r = X.decision_table([("x > 0", "x"), ("x > 5", "1"), ("x <= 0", "10 / x")]).check()
     assert sorted((p.kind, p.row) for p in r.problems) == [("may_error", "row 3"), ("shadowed", "row 2")]
+
+
+class _Amount(BaseModel):
+    amount: int = Field(ge=0)
+
+
+def test_a_value_table_without_a_spec_still_gets_the_rule_checks() -> None:
+    # the result's own constraints, likely mistakes and examples all count without returns
+    env = Env(x=Annotated[int, Field(ge=-100, le=100)], a=_Amount)
+    r = env.decision_table([("x > 0", "_Amount{amount: x}"), ("x <= 0", "_Amount{amount: x}")]).check()
+    assert [(p.kind, p.row) for p in r.problems] == [("violates", "row 2")], str(r)
+    tiers = Env(x=int, tier=Literal["gold", "standard"])
+    lint = tiers.decision_table([("tier == 'Gold' || x > 0", "1")], default="2").check()
+    assert [p.kind for p in lint.problems] == ["suspicious"]
+    t = X.decision_table([("x > 0", "x"), ("x <= 0", "0")])
+    assert [p.kind for p in t.check(Spec(examples=[({"x": 1}, 5)])).problems] == ["wrong_example"]
+    assert t.check(Spec(examples=[({"x": 3}, 3)])).ok
+
+
+def test_check_rule_on_a_table_uses_the_envs_assumptions() -> None:
+    t = X.decision_table([("x > 0", "true")])
+    assert not X.check_rule(t).ok
+    assert X.assume("x > 0").check_rule(t).ok
+
+
+def test_a_table_can_be_replaced() -> None:
+    import dataclasses
+
+    t = dataclasses.replace(X.decision_table([("x > 0", "1")]), default="0")
+    assert t.evaluate({"x": -1}) == 0
+
+
+def test_problem_json_names_the_row() -> None:
+    from celspresso._cli import _problem_json
+
+    r = X.decision_table([("true", "1")], default="0").check()
+    assert _problem_json(r.problems[0])["row"] == "the default"

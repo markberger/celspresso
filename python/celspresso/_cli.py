@@ -469,7 +469,7 @@ def run_check(
     rf: RuleFile, names: Sequence[str] | None = None, timeout: float | None = None
 ) -> dict[str, RuleCheck]:
     """`Env.check_rule` on each rule (or just `names`), with the file's invariants,
-    requirements and assumptions."""
+    must_allow cases and assumptions."""
     return {
         n: rf.tables[n].check(rf.spec, timeout=timeout)
         if n in rf.tables

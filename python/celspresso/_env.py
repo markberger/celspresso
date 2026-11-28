@@ -705,7 +705,14 @@ class Env:
         if isinstance(rule, DecisionTable):
             if rule.env._fingerprint != self._fingerprint:
                 raise ValueError("check_rule was given a table built in a different Env")
-            return rule.check(spec, timeout=timeout)
+            return rule.check(spec.assuming(*self._assumptions), timeout=timeout)
+        return self._vet(rule, spec, timeout=timeout)
+
+    def _vet(
+        self, rule: str | Expr[Any], spec: Spec, *, timeout: float | None, values_ok: bool = False
+    ) -> RuleCheck:
+        """`check_rule` on a rule. With `values_ok`, a value rule is checked even when the
+        spec says nothing about values (a decision table: its own checks come first)."""
         # this env's own assumptions apply even to a rule compiled in a sibling Env
         assuming = (*self._assumptions, *spec.assumptions)
         src = rule if isinstance(rule, str) else rule.source
@@ -741,7 +748,7 @@ class Env:
                     "apply only to true/false rules (say what its result must satisfy with ensures)"
                 )
                 return RuleCheck(src, expr, (Problem("invalid", msg),))
-            if not spec.ensures and spec.returns is None:
+            if not spec.ensures and spec.returns is None and not values_ok:
                 msg = (
                     f"the rule gives {expr.output_type}, not true or false; to check a rule that "
                     "computes a value, give the spec its type (returns) or conditions on it (ensures)"

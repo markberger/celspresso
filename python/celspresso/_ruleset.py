@@ -19,7 +19,8 @@ __all__ = ["RuleSet"]
 class RuleSet:
     """A named collection of rules (compiled expressions or decision tables) from one
     Env, checked as a group. `rules` maps each name to its expression (a table's is
-    `table.expr`); `tables` holds the ones given as tables."""
+    `table.expr`, so a table with a row that doesn't compile raises TableRowError here);
+    `tables` holds the ones given as tables."""
 
     def __init__(
         self,

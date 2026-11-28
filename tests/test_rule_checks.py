@@ -163,7 +163,7 @@ EXAMPLES = [
 ]
 
 
-def test_require_catches_rules_too_narrow_to_be_useful() -> None:
+def test_must_allow_catches_rules_too_narrow_to_be_useful() -> None:
     # safe, so the invariants alone accept it, but it allows almost nobody
     assert env.check_rule(NARROW, INVARIANTS).ok
     r = env.check_rule(NARROW, Spec(INVARIANTS, must_allow=MUST_ALLOW))

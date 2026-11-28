@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import combinations
 from typing import TYPE_CHECKING, Any, Literal
 
-from ._env import Predicate, Problem, RuleCheck, _failure
+from ._env import Predicate, Problem, RuleCheck
 from ._errors import CelError, CelEvaluationError, CelTypeError, _CompileFailure
 from ._spec import Spec
 
@@ -53,7 +53,8 @@ class TableRowError(CelTypeError):
 
 class NoRowMatches(CelEvaluationError, LookupError):
     """`DecisionTable.evaluate` was given an input that no row matches (and there's no
-    default). A CelEvaluationError, like any other evaluation failure."""
+    default). A CelEvaluationError, like any other evaluation failure; it points at no
+    part of the source, so its `expression_id` and `span` are zero."""
 
     def __init__(self) -> None:
         msg = "no row of the table matches this input"
@@ -75,7 +76,7 @@ class DecisionTable:
     rows: tuple[Row, ...]
     default: str | None
     unique: bool
-    source: str
+    source: str = field(init=False)
 
     def __init__(
         self,
@@ -154,16 +155,17 @@ class DecisionTable:
         timeout: float | None = None,
     ) -> RuleCheck:
         """Vet the table: its structure (see the class), then the whole table as a rule
-        with `Env.check_rule`. Each problem's `row` names the row it concerns.
+        with `Env.check_rule`. Each problem's `row` names the row it concerns (`overlap`
+        names the later of the two rows).
 
-        A table that computes a value, checked with a spec that says nothing about values
-        (no `returns`, `ensures`, `invariants` or `must_allow`), gets only the structural
-        checks and a check that it never fails."""
+        Unlike `check_rule`, a table that computes a value needs no `returns` or `ensures`:
+        with neither, it is still checked for failures, likely mistakes, its examples and
+        (for a struct result) the result's own field constraints."""
         spec = spec if isinstance(spec, Spec) else Spec(spec)
         assuming = spec.assumptions
         try:
             whens = [w for w, _ in self._parts]
-            expr = self.expr  # every result has one type
+            self.expr  # noqa: B018 - compiles: every result has one type
         except CelError as e:
             return RuleCheck(self.source, None, (Problem("invalid", str(e)),))
         problems: list[Problem] = []
@@ -222,19 +224,9 @@ class DecisionTable:
         # is true were all reported above (they only fail), so the rule's own checks are
         # over the rest: assuming some condition is true drops nothing unreported
         whole = spec if self.default is not None else spec.assuming(any_row)
-        speaks_of_values = whole.returns is not None or any(
-            (whole.ensures, whole.invariants, whole.must_allow, whole.examples)
-        )
-        if isinstance(expr, Predicate) or speaks_of_values:
-            rule = self.env.check_rule(self.source, whole, timeout=timeout)
-            problems += [self._attribute(p) for p in rule.problems]
-            return RuleCheck(self.source, rule.rule, tuple(problems))
-        v = expr.never_errors(assuming=whole.assumptions, timeout=timeout)
-        if v.refuted:
-            problems.append(self._attribute(Problem("may_error", f"evaluation {_failure(expr, v)}", None, v)))
-        elif v.unknown:
-            problems.append(Problem("unverified", f"could not verify that the table never fails: {v.reason}"))
-        return RuleCheck(self.source, expr, tuple(problems))
+        rule = self.env._vet(self.source, whole, timeout=timeout, values_ok=True)
+        problems += [self._attribute(p) for p in rule.problems]
+        return RuleCheck(self.source, rule.rule, tuple(problems))
 
     def _attribute(self, p: Problem) -> Problem:
         """`p`, naming the row that decides its counterexample."""

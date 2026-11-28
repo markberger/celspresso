@@ -150,7 +150,7 @@ How the checks treat a rule that computes a value:
 - `examples` take the expected result: a value, a model instance, or a dict of its fields.
 - Inputs on which the rule fails are reported once, as a runtime failure. The `ensures` checks cover only the inputs where the rule has a value.
 - Invariants and `must_allow` apply only to true/false rules.
-- `check_rule` accepts a rule that computes a value only when the spec says something about results (`returns` or `ensures`). So a gate written for true/false rules never passes such a rule by accident.
+- `check_rule` accepts a rule that computes a value only when the spec says something about results (`returns` or `ensures`). So a gate written for true/false rules never passes such a rule by accident. A decision table is the exception: `table.check()` vets a table that computes a value with or without them.
 
 ### Decision tables
 
