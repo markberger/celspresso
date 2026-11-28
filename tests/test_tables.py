@@ -203,3 +203,58 @@ def test_errors_name_the_row_and_evaluate_agrees_with_expr() -> None:
     assert kinds(mixed.check()) == ["invalid"]
     with pytest.raises(CelError):
         mixed.evaluate({"order": {"status": "ok", "total": 1, "days": 1}})
+
+
+X = Env(x=Annotated[int, Field(ge=-100, le=100)])
+
+
+def test_a_row_shadowed_by_failing_conditions_says_so() -> None:
+    # rows 1 and 2 fail at x = 0, so row 3 never decides; the failure itself is may_error
+    t = X.decision_table([("10 / x > 1", "1"), ("10 / x <= 1", "2"), ("x == 0", "3")])
+    r = t.check(Spec(returns=int))
+    assert sorted(kinds(r)) == ["may_error", "shadowed"], str(r)
+    assert "row 3 never decides anything: row 1 and row 2 catch or fail on every input" in str(r)
+    assert "x = 0" in str(r)
+    # a row really caught by earlier ones keeps the plain wording
+    caught = X.decision_table([("x > 0", "1"), ("x > 5", "2")], default="0")
+    assert "row 2 never decides anything: row 1 catches every input it matches" in str(
+        caught.check(Spec(returns=int))
+    )
+
+
+def test_failing_results_and_conditions_name_the_row() -> None:
+    # a result that fails, with no default: attributed to the row that gives it
+    r = X.decision_table([("x >= 0", "10 / x"), ("x < 0", "1")]).check(Spec(returns=int))
+    assert kinds(r) == ["may_error"], str(r)
+    assert str(r).splitlines()[1].startswith("- row 1: ")
+    # with a default, a failing condition is may_error, and the default still counts as used
+    r = X.decision_table([("10 / x > 1", "1")], default="0").check(Spec(returns=int))
+    assert kinds(r) == ["may_error"], str(r)
+
+
+def test_require_problems_show_once_no_row_matches_is_fixed() -> None:
+    # without a default, inputs no row matches are reported as no_match only: the rule's own
+    # checks assume some row matches, so too_narrow hides behind the gap
+    t = X.decision_table([("x > 0", "true")])
+    assert kinds(t.check(Spec(require={"low": "x < -5"}))) == ["no_match"]
+    t = X.decision_table([("x > 0", "true")], default="false")
+    assert kinds(t.check(Spec(require={"low": "x < -5"}))) == ["too_narrow"]
+
+
+def test_an_explicit_name_may_not_collide_with_a_default_one() -> None:
+    with pytest.raises(ValueError, match="distinct"):
+        X.decision_table([Row("x > 0", "1", "row 2"), Row("x <= 0", "2")])
+
+
+def test_diff_compiles_table_rows_on_their_own(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from celspresso._cli import main
+
+    body = '[vars]\nx = "int"\n\n[rules.r]\ndefault = "2"\nrows = [{{ when = "{when}", then = "1" }}]\n'
+    old, new = tmp_path / "old.toml", tmp_path / "new.toml"
+    old.write_text(body.format(when="x > 0"))
+    # splices into valid CEL as a whole table, but isn't a condition on its own
+    new.write_text(body.format(when="x > 0) || (true"))
+    assert main(["diff", "--no-check", str(old), str(new)]) != 0
+    out = capsys.readouterr().out
+    assert "r: invalid" in out
+    assert "row 1's condition" in out

@@ -515,11 +515,15 @@ class Change:
         return f"{_SINGULAR[self.section]} {self.name}"
 
 
-def _compile(env: Env, source: str | None) -> tuple[Expr[Any] | None, str | None]:
+def _compile(
+    env: Env, source: str | None, table: DecisionTable | None = None
+) -> tuple[Expr[Any] | None, str | None]:
     if source is None:
         return None, None
     try:
-        return env.compile(source), None
+        # a table compiles row by row first: a row that doesn't compile on its own may
+        # still splice into valid CEL, and its error should name the row
+        return (table.expr if table is not None else env.compile(source)), None
     except CelError as e:
         return None, str(e)
 
@@ -531,7 +535,16 @@ def run_diff(old: RuleFile, new: RuleFile, *, limit: int = 3, timeout: float | N
     (an assumption added in the new file can't hide a change)."""
     shared = [a for a in new.assumptions if a in old.assumptions]
     out = [
-        _rule_change(new.env, name, old.rules.get(name), new.rules.get(name), shared, limit, timeout)
+        _rule_change(
+            new.env,
+            name,
+            old.rules.get(name),
+            new.rules.get(name),
+            shared,
+            limit,
+            timeout,
+            (old.tables.get(name), new.tables.get(name)),
+        )
         for name in [*old.rules, *(n for n in new.rules if n not in old.rules)]
     ]
     for section in _CONDITIONS:
@@ -558,8 +571,9 @@ def _rule_change(
     assuming: list[str],
     limit: int,
     timeout: float | None,
+    tables: tuple[DecisionTable | None, DecisionTable | None] = (None, None),
 ) -> Change:
-    (pa, old_error), (pb, new_error) = _compile(env, a), _compile(env, b)
+    (pa, old_error), (pb, new_error) = _compile(env, a, tables[0]), _compile(env, b, tables[1])
     if b is None:
         return Change(name, "removed", a, b)
     if pb is None:

@@ -143,9 +143,14 @@ class DecisionTable:
             if v.unknown:
                 undecided(f"{row.name} can match", v)
             elif v.refuted:
-                alone = i > 0 and w.satisfiable(assuming=assuming, timeout=timeout).proved
-                verb = "catches" if i == 1 else "catch"
-                why = f": {_names(self.rows[:i])} {verb} every input it matches" if alone else ""
+                why = ""
+                if i > 0 and w.satisfiable(assuming=assuming, timeout=timeout).proved:
+                    # earlier rows decide every input it matches, unless a condition fails first
+                    earlier = self.env.predicate(_any(whens[:i]))
+                    catch = w.implies(earlier, assuming=assuming, timeout=timeout).proved
+                    plural = i > 1
+                    verb = ("catch" if plural else "catches") if catch else "catch or fail on"
+                    why = f": {_names(self.rows[:i])} {verb} every input it matches"
                 problems.append(Problem("shadowed", f"{row.name} never decides anything{why}", None, v))
         if self.default is None:
             # a condition that fails counts as no match: the table fails there too
