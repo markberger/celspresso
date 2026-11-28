@@ -34,23 +34,66 @@ impl Constraints {
     }
 }
 
+/// When a struct field counts as set (`has(m.f)`), and what it reads as when it isn't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Presence {
+    /// Always present: `has()` is true unless the field holds null, and a struct
+    /// literal must set it (Pydantic models, dataclasses).
+    #[default]
+    Declared,
+    /// Protobuf fields without presence (proto3 scalars, repeated, map): always
+    /// stored; `has()` is true when the value isn't its type's zero value. A literal
+    /// may leave it out, and it is then the zero value.
+    Implicit,
+    /// Protobuf fields with presence (messages, `optional`, oneof members, proto2):
+    /// stored only when set. `has()` is whether it is set; an unset field reads as its
+    /// type's default (the zero value, an empty message, or null for a nullable
+    /// wrapper type, which is set exactly when it isn't null).
+    Explicit,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldDecl {
     pub name: String,
     pub ty: CelType,
     pub constraints: Constraints,
+    pub presence: Presence,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructDecl {
     pub name: String,
     pub fields: Vec<FieldDecl>,
+    /// Protobuf oneofs: (name, member fields). At most one member of each is set;
+    /// every member has explicit presence.
+    pub oneofs: Vec<(String, Vec<String>)>,
 }
 
 impl StructDecl {
     pub fn field(&self, name: &str) -> Option<&FieldDecl> {
         self.fields.iter().find(|f| f.name == name)
     }
+
+    /// The oneof `field` belongs to, if any.
+    pub fn oneof_of(&self, field: &str) -> Option<&(String, Vec<String>)> {
+        self.oneofs.iter().find(|(_, members)| members.iter().any(|m| m == field))
+    }
+}
+
+/// Whether `t` may be declared with implicit presence: it has a zero value that
+/// `has()` compares against (a scalar, list or map; never a struct or nullable).
+pub fn implicit_ok(t: &CelType) -> bool {
+    matches!(
+        t,
+        CelType::Bool
+            | CelType::Int
+            | CelType::Uint
+            | CelType::Double
+            | CelType::String
+            | CelType::Bytes
+            | CelType::List(_)
+            | CelType::Map(..)
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +134,9 @@ pub struct Contract {
 /// The type environment the checker resolves against.
 #[derive(Clone, Debug, Default)]
 pub struct Schema {
+    /// The namespace struct names are resolved in (a protobuf package): `Order{}` in
+    /// container `shop.v1` means `shop.v1.Order` if that is declared.
+    pub container: String,
     pub structs: BTreeMap<String, StructDecl>,
     pub vars: BTreeMap<String, VarDecl>,
     pub functions: BTreeMap<String, FunctionDecl>,
@@ -99,6 +145,26 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// The declared struct `name` refers to, resolved against the container as CEL
+    /// does: `a.b` in container `x.y` tries `x.y.a.b`, `x.a.b`, then `a.b`; a leading
+    /// `.` makes a name absolute.
+    pub fn resolve_struct(&self, name: &str) -> Option<String> {
+        if let Some(abs) = name.strip_prefix('.') {
+            return self.structs.contains_key(abs).then(|| abs.to_string());
+        }
+        let mut scope = self.container.as_str();
+        loop {
+            let candidate = if scope.is_empty() { name.to_string() } else { format!("{scope}.{name}") };
+            if self.structs.contains_key(&candidate) {
+                return Some(candidate);
+            }
+            if scope.is_empty() {
+                return None;
+            }
+            scope = scope.rsplit_once('.').map_or("", |(parent, _)| parent);
+        }
+    }
+
     pub fn with_stdlib() -> Schema {
         let mut s = Schema::default();
         // extension libraries add overloads to core names (`string(net.IP)`): merge them

@@ -2,8 +2,8 @@
 //! module exposes a compiled-environment core, compiled programs, and `verify`.
 
 use celspresso_check::{
-    check, expand_definitions, CelType, CheckedExpr, Constraints, Contract, Definition, FieldDecl, FunctionDecl, Overload, Schema,
-    StructDecl, VarDecl,
+    check, expand_definitions, implicit_ok, CelType, CheckedExpr, Constraints, Contract, Definition, FieldDecl, FunctionDecl, Overload,
+    Presence, Schema, StructDecl, VarDecl,
 };
 use celspresso_eval::{date, evaluate, evaluate_traced, time, Functions, Key, Limits, StructValue, Value};
 use celspresso_syntax::{parse, render_diagnostic, unparse, Literal, Span};
@@ -12,7 +12,7 @@ use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pyo3::create_exception!(_celspresso, CompileError, PyException);
@@ -428,14 +428,33 @@ fn value_from_py(
                     Some(d) => d.get_item(&f.name)?,
                     None => None,
                 };
-                match get_field(obj, &f.name, reader, &fpath)? {
-                    Some(v) => {
+                let got = get_field(obj, &f.name, reader, &fpath)?;
+                match (f.presence, got) {
+                    // an explicit field that is missing or None is unset: not stored
+                    (Presence::Explicit, None) => {}
+                    (Presence::Explicit, Some(v)) if v.is_none() => {}
+                    (_, Some(v)) => {
                         fields.insert(f.name.clone(), value_from_py(&v, &f.ty, Some(&f.constraints), schema, readers, &fpath)?);
                     }
-                    None if matches!(f.ty, CelType::Nullable(_)) => {
+                    (Presence::Implicit, None) => {
+                        let zero = celspresso_eval::presence::default_value(&f.ty, schema)
+                            .ok_or_else(|| PyTypeError::new_err(format!("missing field '{fpath}'")))?;
+                        fields.insert(f.name.clone(), zero);
+                    }
+                    (Presence::Declared, None) if matches!(f.ty, CelType::Nullable(_)) => {
                         fields.insert(f.name.clone(), Value::Null);
                     }
-                    None => return Err(PyTypeError::new_err(format!("missing field '{fpath}'"))),
+                    (Presence::Declared, None) => return Err(PyTypeError::new_err(format!("missing field '{fpath}'"))),
+                }
+            }
+            for (oneof, members) in &sd.oneofs {
+                let set: Vec<&String> = members.iter().filter(|m| fields.contains_key(*m)).collect();
+                if set.len() > 1 {
+                    return Err(PyValueError::new_err(format!(
+                        "'{path}' sets {} fields of oneof {oneof} ({}); at most one may be set",
+                        set.len(),
+                        set.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(", ")
+                    )));
                 }
             }
             Ok(Value::Struct(Arc::new(StructValue { type_name: name.clone(), fields })))
@@ -579,6 +598,10 @@ struct Core {
 type TableRow<'py> = (Vec<Bound<'py, PyAny>>, bool, Bound<'py, PyAny>);
 /// (parameter names, ensures source, total, table) for a host function.
 type ContractSpec<'py> = (Vec<String>, Option<String>, bool, Option<Vec<TableRow<'py>>>);
+/// (field name, type, constraints, presence: "declared" | "implicit" | "explicit")
+type FieldSpec<'py> = (String, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, Option<String>);
+/// (struct name, fields, oneofs: [(name, member fields)])
+type StructSpec<'py> = (String, Vec<FieldSpec<'py>>, Vec<(String, Vec<String>)>);
 
 /// A Value as a literal for a function table (scalars only).
 fn value_literal(v: &Value) -> Option<Literal> {
@@ -601,19 +624,46 @@ impl Core {
     #[new]
     #[pyo3(signature = (structs, vars, functions, defs, readers=None))]
     fn new(
-        structs: Vec<(String, Vec<(String, Bound<'_, PyAny>, Option<Bound<'_, PyAny>>)>)>,
+        structs: Vec<StructSpec<'_>>,
         vars: Vec<(String, Bound<'_, PyAny>, Option<Bound<'_, PyAny>>)>,
         functions: Vec<(String, String, bool, Vec<Bound<'_, PyAny>>, Bound<'_, PyAny>, Option<ContractSpec<'_>>)>,
         defs: Vec<(String, String, Option<Vec<(String, Bound<'_, PyAny>)>>)>,
         readers: Option<HashMap<String, Vec<String>>>,
     ) -> PyResult<Self> {
         let mut s = Schema::with_stdlib();
-        for (name, fields) in structs {
+        for (name, fields, oneofs) in structs {
             let mut fs = Vec::new();
-            for (f, t, c) in fields {
-                fs.push(FieldDecl { name: f, ty: type_from_py(&t)?, constraints: constraints_from_py(c.as_ref())? });
+            for (f, t, c, presence) in fields {
+                let ty = type_from_py(&t)?;
+                let presence = match presence.as_deref() {
+                    None | Some("declared") => Presence::Declared,
+                    Some("implicit") if implicit_ok(&ty) => Presence::Implicit,
+                    Some("implicit") => {
+                        return Err(PyValueError::new_err(format!(
+                            "{name}.{f}: a field of type {ty} can't have implicit presence (only scalars, lists and maps have a zero value)"
+                        )))
+                    }
+                    Some("explicit") => Presence::Explicit,
+                    Some(other) => return Err(PyValueError::new_err(format!("{name}.{f}: unknown presence {other:?}"))),
+                };
+                fs.push(FieldDecl { name: f, ty, constraints: constraints_from_py(c.as_ref())?, presence });
             }
-            s.structs.insert(name.clone(), StructDecl { name, fields: fs });
+            let mut seen = BTreeSet::new();
+            for (oneof, members) in &oneofs {
+                for m in members {
+                    match fs.iter().find(|f| &f.name == m) {
+                        None => return Err(PyValueError::new_err(format!("{name}: oneof {oneof} names unknown field '{m}'"))),
+                        Some(f) if f.presence != Presence::Explicit => {
+                            return Err(PyValueError::new_err(format!("{name}.{m}: a oneof member must have explicit presence")))
+                        }
+                        Some(_) if !seen.insert(m.clone()) => {
+                            return Err(PyValueError::new_err(format!("{name}.{m}: a field belongs to at most one oneof")))
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            s.structs.insert(name.clone(), StructDecl { name, fields: fs, oneofs });
         }
         for (name, t, c) in vars {
             s.vars.insert(name.clone(), VarDecl { name, ty: type_from_py(&t)?, constraints: constraints_from_py(c.as_ref())? });

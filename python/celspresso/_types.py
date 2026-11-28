@@ -16,7 +16,17 @@ from collections.abc import Set as AbstractSet
 from typing import Any, Union, get_args, get_origin
 
 from ._celspresso import pattern_error
-from .schema import Constraints, Field, Struct, TypeRef, _check_fixed, _check_map_value, _check_struct_name
+from .schema import (
+    Constraints,
+    Field,
+    Presence,
+    Struct,
+    TypeRef,
+    _check_fixed,
+    _check_map_value,
+    _check_oneofs,
+    _check_struct_name,
+)
 
 TypeSpec = Any  # "int" | ("list", TypeSpec) | ("nullable", TypeSpec) | ("struct", name) | ...
 
@@ -75,7 +85,14 @@ class SchemaContext:
         if not self._live:
             raise RuntimeError("a SchemaContext is only usable during the schema_for call it was passed to")
 
-    def struct(self, key: Any, build: Callable[[], Iterable[Field]], *, name: str | None = None) -> TypeRef:
+    def struct(
+        self,
+        key: Any,
+        build: Callable[[], Iterable[Field]],
+        *,
+        name: str | None = None,
+        oneofs: Mapping[str, Iterable[str]] | None = None,
+    ) -> TypeRef:
         """The struct for `key` (usually a class), calling `build()` for its fields the
         first time. `build` may convert types that refer back to `key`: recursion works.
         Keys are compared by equality if hashable (so a class, a string such as a
@@ -83,11 +100,13 @@ class SchemaContext:
         (and any registered while building it) is forgotten.
 
         The struct is named `name` if given and free, else after the class
-        (`Name`, then `module.Qualname`), with `#2`, `#3`, ... appended if taken."""
+        (`Name`, then `module.Qualname`), with `#2`, `#3`, ... appended if taken.
+
+        `oneofs` maps each protobuf oneof to its member fields (see `schema.Struct`)."""
         self._check_live()
         if name is not None:
             _check_struct_name(name)
-        return TypeRef._unchecked(("struct", self._b._register(key, self._adapter, build, name)))
+        return TypeRef._unchecked(("struct", self._b._register(key, self._adapter, build, name, oneofs)))
 
     def convert(self, tp: Any, constraints: Constraints | None = None) -> tuple[TypeRef, Constraints]:
         """The CEL type for a Python annotation (through every adapter), and the
@@ -103,13 +122,15 @@ class SchemaContext:
         constraints: Constraints | None = None,
         *,
         reader: Callable[[Any], Any] | None = None,
+        presence: Presence = "declared",
     ) -> Field:
         """A struct field of Python type `tp`; for use inside `struct(..., build)`.
-        `reader` reads the value from the containing object (see `schema.Field`)."""
+        `reader` reads the value from the containing object, and `presence` says when
+        `has()` counts it as set (see `schema.Field`)."""
         self._check_live()
         where = f"{self._b._building[-1]}.{name}" if self._b._building else name
         ref, cons = self._convert(tp, constraints, where)
-        return Field(name, ref, cons, reader=reader)
+        return Field(name, ref, cons, reader=reader, presence=presence)
 
     def type_hints(self, cls: type) -> dict[str, Any]:
         """`typing.get_type_hints(cls, include_extras=True)`, also resolving string
@@ -251,6 +272,10 @@ class SchemaBuilder:
         self.structs: dict[str, list[tuple[str, TypeSpec, dict[str, Any] | None]]] = {}
         # struct name -> {field name: reader}, for fields with a custom reader
         self.readers: dict[str, dict[str, Callable[[Any], Any]]] = {}
+        # struct name -> {field name: "implicit" | "explicit"}, for protobuf-style fields
+        self.presence: dict[str, dict[str, str]] = {}
+        # struct name -> its oneofs: ((name, member fields), ...)
+        self.oneofs: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {}
         # struct name -> (the key an adapter registered it under, that adapter)
         self.owners: dict[str, tuple[Any, Any]] = {}
         self._by_key: dict[Any, str] = {}  # _key_of(key) -> name; owners keeps the keys alive
@@ -263,6 +288,8 @@ class SchemaBuilder:
         b = SchemaBuilder.__new__(SchemaBuilder)
         b.structs = dict(self.structs)
         b.readers = dict(self.readers)
+        b.presence = dict(self.presence)
+        b.oneofs = dict(self.oneofs)
         b.owners = dict(self.owners)
         b._by_key = dict(self._by_key)
         b._journal = []
@@ -306,10 +333,16 @@ class SchemaBuilder:
                     raise ValueError(
                         f"struct name '{st.name}' is already used by {self.owners[st.name][0]!r}"
                     )
-                if self.structs[st.name] != spec or self.readers.get(st.name, {}) != st._readers():
+                if (
+                    self.structs[st.name] != spec
+                    or self.readers.get(st.name, {}) != st._readers()
+                    or self.presence.get(st.name, {}) != st._presence()
+                    or self.oneofs.get(st.name, ()) != st.oneofs
+                ):
                     raise ValueError(f"struct '{st.name}' is already declared with different fields")
             self.structs[st.name] = spec
             self._set_readers(st.name, st._readers())
+            self._set_presence(st.name, st._presence(), st.oneofs)
         for st in new:
             for f in st.fields:
                 where = f"{st.name}.{f.name}"
@@ -377,7 +410,12 @@ class SchemaBuilder:
             n += 1
 
     def _register(
-        self, key: Any, adapter: Any, build: Callable[[], Iterable[Field]], preferred: str | None
+        self,
+        key: Any,
+        adapter: Any,
+        build: Callable[[], Iterable[Field]],
+        preferred: str | None,
+        oneofs: Mapping[str, Iterable[str]] | None = None,
     ) -> str:
         known = self._by_key.get(_key_of(key))
         if known is not None:
@@ -390,7 +428,7 @@ class SchemaBuilder:
         self._journal.append(name)
         self._building.append(name)
         try:
-            return self._finish(name, build)
+            return self._finish(name, build, oneofs or {})
         except BaseException:
             # undo this struct and everything registered while building it (which may
             # refer to it), so an adapter that catches the error sees no half-built struct
@@ -399,12 +437,16 @@ class SchemaBuilder:
                 del self._by_key[_key_of(k)]
                 del self.structs[undone]
                 self.readers.pop(undone, None)
+                self.presence.pop(undone, None)
+                self.oneofs.pop(undone, None)
             del self._journal[mark:]
             raise
         finally:
             self._building.pop()
 
-    def _finish(self, name: str, build: Callable[[], Iterable[Field]]) -> str:
+    def _finish(
+        self, name: str, build: Callable[[], Iterable[Field]], oneofs: Mapping[str, Iterable[str]]
+    ) -> str:
         fields = list(build())
         seen: set[str] = set()
         out: list[tuple[str, TypeSpec, dict[str, Any] | None]] = []
@@ -420,7 +462,21 @@ class SchemaBuilder:
             out.append((f.name, f.type._spec, f.constraints._spec()))
         self.structs[name] = out
         self._set_readers(name, {f.name: f.reader for f in fields if f.reader is not None})
+        presence = {f.name: f.presence for f in fields if f.presence != "declared"}
+        self._set_presence(name, presence, _check_oneofs(name, fields, oneofs))
         return name
+
+    def _set_presence(
+        self, name: str, presence: dict[str, str], oneofs: tuple[tuple[str, tuple[str, ...]], ...]
+    ) -> None:
+        if presence:
+            self.presence[name] = presence
+        else:
+            self.presence.pop(name, None)
+        if oneofs:
+            self.oneofs[name] = oneofs
+        else:
+            self.oneofs.pop(name, None)
 
     def _set_readers(self, name: str, readers: dict[str, Callable[[Any], Any]]) -> None:
         if readers:

@@ -236,7 +236,13 @@ mod tests {
             "M".into(),
             StructDecl {
                 name: "M".into(),
-                fields: vec![FieldDecl { name: "age".into(), ty: CelType::Int, constraints: cons(|c| c.ge = Some(0.0)) }],
+                fields: vec![FieldDecl {
+                    name: "age".into(),
+                    ty: CelType::Int,
+                    constraints: cons(|c| c.ge = Some(0.0)),
+                    presence: Default::default(),
+                }],
+                oneofs: vec![],
             },
         );
         let m = |age: i64| {

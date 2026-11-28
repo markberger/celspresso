@@ -9,10 +9,21 @@ fn schema() -> Arc<Schema> {
         StructDecl {
             name: "User".into(),
             fields: vec![
-                FieldDecl { name: "age".into(), ty: CelType::Int, constraints: Default::default() },
-                FieldDecl { name: "roles".into(), ty: CelType::list(CelType::String), constraints: Default::default() },
-                FieldDecl { name: "nick".into(), ty: CelType::nullable(CelType::String), constraints: Default::default() },
+                FieldDecl { name: "age".into(), ty: CelType::Int, constraints: Default::default(), presence: Default::default() },
+                FieldDecl {
+                    name: "roles".into(),
+                    ty: CelType::list(CelType::String),
+                    constraints: Default::default(),
+                    presence: Default::default(),
+                },
+                FieldDecl {
+                    name: "nick".into(),
+                    ty: CelType::nullable(CelType::String),
+                    constraints: Default::default(),
+                    presence: Default::default(),
+                },
             ],
+            oneofs: vec![],
         },
     );
     s.vars.insert("user".into(), VarDecl { name: "user".into(), ty: CelType::Struct("User".into()), constraints: Default::default() });
@@ -144,7 +155,12 @@ fn hints_for_other_languages() {
 fn lint_flags_impossible_literals() {
     let mut s = (*schema()).clone();
     let tier = Constraints { one_of: Some(vec![Literal::String("free".into()), Literal::String("pro".into())]), ..Default::default() };
-    s.structs.get_mut("User").unwrap().fields.push(FieldDecl { name: "tier".into(), ty: CelType::String, constraints: tier.clone() });
+    s.structs.get_mut("User").unwrap().fields.push(FieldDecl {
+        name: "tier".into(),
+        ty: CelType::String,
+        constraints: tier.clone(),
+        presence: Default::default(),
+    });
     s.vars.insert("t".into(), VarDecl { name: "t".into(), ty: CelType::String, constraints: tier });
     let s = Arc::new(s);
     let warnings =
@@ -156,4 +172,26 @@ fn lint_flags_impossible_literals() {
     assert_eq!(warnings("t in ['free', 'gold', 'x']").len(), 2);
     // comprehension variables that shadow nothing declared are not checked
     assert!(warnings("user.roles.exists(t, t == 'admin')").is_empty());
+}
+
+#[test]
+fn struct_names_resolve_against_the_container() {
+    let mut s = Schema::with_stdlib();
+    for name in ["a.b.M", "a.M", "M", "a.b.N"] {
+        s.structs.insert(name.into(), StructDecl { name: name.into(), fields: vec![], oneofs: vec![] });
+    }
+    s.container = "a.b".into();
+    assert_eq!(s.resolve_struct("M").as_deref(), Some("a.b.M"));
+    assert_eq!(s.resolve_struct("b.N").as_deref(), Some("a.b.N"));
+    assert_eq!(s.resolve_struct(".M").as_deref(), Some("M"));
+    assert_eq!(s.resolve_struct(".a.M").as_deref(), Some("a.M"));
+    assert_eq!(s.resolve_struct("Q"), None);
+    s.container = "a".into();
+    assert_eq!(s.resolve_struct("M").as_deref(), Some("a.M"));
+    s.container = String::new();
+    assert_eq!(s.resolve_struct("M").as_deref(), Some("M"));
+
+    s.container = "a.b".into();
+    let c = check(parse("N{}").unwrap(), Arc::new(s)).unwrap();
+    assert_eq!(c.output_type().to_string(), "a.b.N");
 }

@@ -393,3 +393,13 @@ inside `[rules]` fall back to a section line or 1.
 About 18k calls at 190 rows.
 - *Fix:* one query per row against the disjunction of later rows, then pair up only hits.
 - *Found:* review of decision tables.
+
+### Field presence: protobuf behaviour the core can't express yet
+- proto2 custom defaults (`[default = -32]`): an unset field reads as its type's zero.
+- `null` inside a repeated or map field of wrappers, Timestamps or Durations is kept, where
+  protobuf drops it (`[1, null]` stores `[1]`).
+- An unset `google.protobuf.Value` / `Any` field (typed `dyn`) has no default and errors.
+- Struct names resolve against `Schema.container`; variable names don't, and Python can't
+  set the container.
+- *Fix:* add per-field defaults; prune nulls on store; model JSON values; resolve idents.
+- *Found:* conformance proto2/proto3/wrappers/namespace failures after adding presence.

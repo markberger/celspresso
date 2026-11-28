@@ -27,14 +27,14 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from ._types import TypeSpec
 
-__all__ = ["Constraints", "Field", "Struct", "T", "TypeRef"]
+__all__ = ["Constraints", "Field", "Presence", "Struct", "T", "TypeRef"]
 
 _SCALARS = (
     "bool",
@@ -145,6 +145,30 @@ def _check_map_value(spec: Any, where: str) -> None:
     # a fixed-point scale applies to a field or list element; map keys and values have none
     if _contains_fixed(spec):
         raise TypeError(f"{where}: fixed-point map keys and values are not supported; use a list of structs")
+
+
+def _check_oneofs(
+    name: str, fields: Iterable[Field], oneofs: Mapping[str, Iterable[str]]
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """`oneofs` as a tuple, once each member is an explicit field of only one oneof."""
+    by_name = {f.name: f for f in fields}
+    out: list[tuple[str, tuple[str, ...]]] = []
+    owner: dict[str, str] = {}
+    for oneof, members in oneofs.items():
+        ms = tuple(members)
+        if isinstance(members, str) or not ms:
+            raise TypeError(f"struct '{name}': oneof {oneof!r} must list its member fields")
+        for m in ms:
+            f = by_name.get(m)
+            if f is None:
+                raise ValueError(f"struct '{name}': oneof {oneof!r} names unknown field {m!r}")
+            if f.presence != "explicit":
+                raise ValueError(f"struct '{name}': oneof member '{m}' must have presence='explicit'")
+            if m in owner:
+                raise ValueError(f"struct '{name}': field '{m}' is in oneofs {owner[m]!r} and {oneof!r}")
+            owner[m] = oneof
+        out.append((oneof, ms))
+    return tuple(out)
 
 
 def _check_struct_name(name: Any) -> None:
@@ -309,12 +333,29 @@ class Field:
     Conversion is eager: on each evaluation, every reader of every object reachable from
     the variables passed runs once, whether or not the expression reads that field. Make
     readers cheap (prefetch related rows first) or leave expensive data out of the
-    variables."""
+    variables.
+
+    `presence` says when `has(x.field)` is true and what an unset field reads as. It
+    follows protobuf:
+
+    - `"declared"` (the default, as for Pydantic and dataclass fields): the field is
+      always there. `has()` is true unless it holds null, and a struct literal must set
+      it.
+    - `"implicit"` (a proto3 scalar, repeated or map field): unset means the type's zero
+      value (`0`, `""`, `false`, empty). `has()` is true when the value isn't zero, and a
+      literal may leave it out.
+    - `"explicit"` (a message field, a proto3 `optional` or oneof member, a proto2
+      field): set or not, independently of its value. An unset field reads as its
+      type's default (zero, an empty message, or null for a nullable type, which is set
+      exactly when it isn't null), and its constraints apply only while it is set. When
+      reading, a missing key or attribute, or `None`, means unset; the verifier's
+      values leave unset fields out."""
 
     name: str
     type: TypeRef
     constraints: Constraints = field(default_factory=Constraints)
     reader: Callable[[Any], Any] | None = field(default=None, kw_only=True)
+    presence: Presence = field(default="declared", kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.isidentifier():
@@ -324,17 +365,45 @@ class Field:
             raise TypeError(f"field '{self.name}': constraints must be Constraints, got {self.constraints!r}")
         if self.reader is not None and not callable(self.reader):
             raise TypeError(f"field '{self.name}': reader must be callable, got {self.reader!r}")
+        if self.presence not in _PRESENCES:
+            raise ValueError(
+                f"field '{self.name}': presence must be one of {', '.join(map(repr, _PRESENCES))}, "
+                f"got {self.presence!r}"
+            )
+        if self.presence == "implicit" and not _has_zero(self.type._spec):
+            raise TypeError(
+                f"field '{self.name}': only scalars, lists and maps can have implicit presence "
+                "(they have a zero value); use presence='explicit'"
+            )
+
+
+Presence = Literal["declared", "implicit", "explicit"]
+_PRESENCES: tuple[str, ...] = ("declared", "implicit", "explicit")
+
+
+def _has_zero(spec: TypeSpec) -> bool:
+    """Whether a field of this type can have implicit presence."""
+    if isinstance(spec, str):
+        return spec in ("bool", "int", "uint", "double", "string", "bytes")
+    return spec[0] in ("list", "map", "fixed")
 
 
 @dataclass(frozen=True)
 class Struct:
     """A named record type. Its name is how `T.struct(name)` refers to it, and must be
-    unique in an Env: declaring two different structs with one name is an error."""
+    unique in an Env: declaring two different structs with one name is an error.
+
+    `oneofs` maps a protobuf oneof's name to its member fields: at most one of them is
+    set at a time, and setting one in a struct literal unsets the others. Members must
+    have explicit presence."""
 
     name: str
     fields: tuple[Field, ...]
+    oneofs: tuple[tuple[str, tuple[str, ...]], ...]
 
-    def __init__(self, name: str, fields: Iterable[Field]) -> None:
+    def __init__(
+        self, name: str, fields: Iterable[Field], *, oneofs: Mapping[str, Iterable[str]] | None = None
+    ) -> None:
         _check_struct_name(name)
         fs = tuple(fields)
         for f in fs:
@@ -347,9 +416,13 @@ class Struct:
             seen.add(f.name)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "fields", fs)
+        object.__setattr__(self, "oneofs", _check_oneofs(name, fs, oneofs or {}))
 
     def _spec(self) -> list[tuple[str, TypeSpec, dict[str, Any] | None]]:
         return [(f.name, f.type._spec, f.constraints._spec()) for f in self.fields]
+
+    def _presence(self) -> dict[str, str]:
+        return {f.name: f.presence for f in self.fields if f.presence != "declared"}
 
     def _readers(self) -> dict[str, Callable[[Any], Any]]:
         return {f.name: f.reader for f in self.fields if f.reader is not None}

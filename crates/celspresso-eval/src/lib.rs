@@ -3,6 +3,7 @@
 pub mod date;
 pub mod ext;
 pub mod net;
+pub mod presence;
 pub mod re2;
 pub mod time;
 pub mod validate;
@@ -10,7 +11,7 @@ pub mod value;
 
 pub use value::{Key, StructValue, Value};
 
-use celspresso_check::{CheckedExpr, Reference};
+use celspresso_check::{CheckedExpr, Presence, Reference, Schema};
 use celspresso_syntax::ast::{ops, Comprehension, Expr, ExprId, ExprKind, Literal};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -179,7 +180,7 @@ impl<'a> Evaluator<'a> {
             }
             ExprKind::Select { operand, field, test_only } => {
                 let v = self.eval(operand)?;
-                select(e, &v, field, *test_only)
+                select(e, &v, field, *test_only, &self.checked.schema)
             }
             ExprKind::Call { target, function, args } => self.call(e, target.as_deref(), function, args),
             ExprKind::List(items) => {
@@ -204,13 +205,24 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Map(Arc::new(m)))
             }
             ExprKind::Struct { type_name, fields } => {
-                let mut out = BTreeMap::new();
-                let Some(sd) = self.checked.schema.structs.get(type_name) else {
+                let schema = self.checked.schema.clone();
+                let Some(sd) = schema.structs.get(type_name) else {
                     return Err(err(e, format!("unknown type '{type_name}'")));
                 };
+                // fields left out hold their default: zero for implicit, unset for
+                // explicit, null for nullable declared ones
+                let mut out = BTreeMap::new();
                 for f in &sd.fields {
-                    if matches!(f.ty, celspresso_check::CelType::Nullable(_)) {
-                        out.insert(f.name.clone(), Value::Null);
+                    match f.presence {
+                        Presence::Implicit => {
+                            if let Some(d) = presence::default_value(&f.ty, &schema) {
+                                out.insert(f.name.clone(), d);
+                            }
+                        }
+                        Presence::Declared if matches!(f.ty, celspresso_check::CelType::Nullable(_)) => {
+                            out.insert(f.name.clone(), Value::Null);
+                        }
+                        _ => {}
                     }
                 }
                 for (name, v) in fields {
@@ -218,7 +230,7 @@ impl<'a> Evaluator<'a> {
                         return Err(err(v, format!("undefined field '{name}' on {type_name}")));
                     }
                     let vv = self.eval(v)?;
-                    out.insert(name.clone(), vv);
+                    presence::store_field(sd, &mut out, name, vv).map_err(|why| err(v, why))?;
                 }
                 Ok(Value::Struct(Arc::new(StructValue { type_name: type_name.clone(), fields: out })))
             }
@@ -464,7 +476,7 @@ impl<'a> Evaluator<'a> {
                     _ => ord != O::Less,
                 })
             }
-            (ops::OPT_SELECT, [x, String(f)]) => opt_select(e, x, f)?,
+            (ops::OPT_SELECT, [x, String(f)]) => opt_select(e, x, f, &self.checked.schema)?,
             (ops::INDEX, [Optional(None), _]) | (ops::OPT_INDEX, [Optional(None), _]) => Optional(None),
             (ops::INDEX | ops::OPT_INDEX, [Optional(Some(x)), idx]) => {
                 let x = x.as_ref().clone();
@@ -611,30 +623,43 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// `v.?field`: an optional of the field, empty when it is absent.
-fn opt_select(e: &Expr, v: &Value, field: &str) -> EvalResult {
+/// `v.?field`: an optional of the field, empty when it is absent (or, on a struct,
+/// not set).
+fn opt_select(e: &Expr, v: &Value, field: &str, schema: &Schema) -> EvalResult {
     let some = |x: &Value| Value::Optional(Some(Arc::new(x.clone())));
     match v {
         Value::Optional(None) => Ok(Value::Optional(None)),
-        Value::Optional(Some(x)) => opt_select(e, x, field),
+        Value::Optional(Some(x)) => opt_select(e, x, field, schema),
         Value::Map(m) => Ok(m.get(&Key::String(Arc::from(field))).map_or(Value::Optional(None), some)),
-        Value::Struct(s) => Ok(s.fields.get(field).map_or(Value::Optional(None), some)),
-        other => select(e, other, field, false).map(|x| some(&x)),
+        Value::Struct(s) => {
+            let sd = schema.structs.get(&s.type_name);
+            // a declared field is present even when null; other fields only when set
+            let present = match sd.and_then(|d| d.field(field)) {
+                Some(f) if f.presence != Presence::Declared => presence::has_field(sd, s, field).unwrap_or(false),
+                _ => s.fields.contains_key(field),
+            };
+            if !present {
+                return Ok(Value::Optional(None));
+            }
+            presence::read_field(sd, s, field, schema).map(|x| some(&x)).map_err(|m| err(e, m))
+        }
+        other => select(e, other, field, false, schema).map(|x| some(&x)),
     }
 }
 
-fn select(e: &Expr, v: &Value, field: &str, test_only: bool) -> EvalResult {
+fn select(e: &Expr, v: &Value, field: &str, test_only: bool, schema: &Schema) -> EvalResult {
     match v {
         // selecting through an optional behaves like `.?`; has() on an empty one is false
         Value::Optional(None) if test_only => Ok(Value::Bool(false)),
-        Value::Optional(Some(x)) if test_only => select(e, x, field, true),
-        Value::Optional(_) => opt_select(e, v, field),
+        Value::Optional(Some(x)) if test_only => select(e, x, field, true, schema),
+        Value::Optional(_) => opt_select(e, v, field, schema),
         Value::Struct(s) => {
+            let sd = schema.structs.get(&s.type_name);
             if test_only {
                 // a field holding null (Pydantic `X | None = None`) is not set
-                return Ok(Value::Bool(s.fields.get(field).is_some_and(|v| !matches!(v, Value::Null))));
+                return presence::has_field(sd, s, field).map(Value::Bool).ok_or_else(|| err(e, format!("no such field '{field}'")));
             }
-            s.fields.get(field).cloned().ok_or_else(|| err(e, format!("no such field '{field}'")))
+            presence::read_field(sd, s, field, schema).map_err(|m| err(e, m))
         }
         Value::Map(m) => {
             let key = Key::String(Arc::from(field));
@@ -648,5 +673,7 @@ fn select(e: &Expr, v: &Value, field: &str, test_only: bool) -> EvalResult {
     }
 }
 
+#[cfg(test)]
+mod presence_tests;
 #[cfg(test)]
 mod tests;

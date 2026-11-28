@@ -2,7 +2,7 @@
 
 use crate::sym::*;
 use crate::zutil;
-use celspresso_check::{CelType, CheckedExpr, Constraints, Reference, Schema};
+use celspresso_check::{CelType, CheckedExpr, Constraints, Presence, Reference, Schema};
 use celspresso_eval::time::{MAX_DUR, MAX_TS, MIN_TS, NANOS};
 use celspresso_eval::{date, Key, StructValue, Value};
 use celspresso_syntax::ast::{ops, Expr, ExprKind, Literal};
@@ -355,14 +355,102 @@ impl Encoder {
                     return self.opaque(ty);
                 };
                 let mut fields = BTreeMap::new();
+                let mut set = BTreeMap::new();
                 for f in &sd.fields {
-                    let v = self.mk_input(&f.ty, &format!("{path}.{}", f.name), Some(&f.constraints), depth + 1);
+                    let fpath = format!("{path}.{}", f.name);
+                    if f.presence != Presence::Explicit {
+                        let v = self.mk_input(&f.ty, &fpath, Some(&f.constraints), depth + 1);
+                        fields.insert(f.name.clone(), v);
+                        continue;
+                    }
+                    if matches!(f.ty, CelType::Nullable(_)) {
+                        // set exactly when it isn't null
+                        let v = self.mk_input(&f.ty, &fpath, Some(&f.constraints), depth + 1);
+                        set.insert(f.name.clone(), Self::field_set(Some(&v)));
+                        fields.insert(f.name.clone(), v);
+                        continue;
+                    }
+                    // an unset field holds its default, and its constraints don't apply
+                    let has = Bool::new_const(format!("has({fpath})"));
+                    let from = self.assumptions.len();
+                    let v = self.mk_input(&f.ty, &fpath, Some(&f.constraints), depth + 1);
+                    self.guard_since(from, &has);
+                    if let Some(eq) = self.default_of(&f.ty, depth + 1).and_then(|d| sym_eq(&v, &d)) {
+                        self.assumptions.push(or(&[&has, &eq]));
+                    }
+                    set.insert(f.name.clone(), has);
                     fields.insert(f.name.clone(), v);
                 }
-                Sym::Struct { name: name.clone(), fields }
+                // at most one member of a oneof is set
+                for (_, members) in &sd.oneofs {
+                    let bits: Vec<&Bool> = members.iter().filter_map(|m| set.get(m)).collect();
+                    for (i, a) in bits.iter().enumerate() {
+                        for b in &bits[i + 1..] {
+                            self.assumptions.push(and(&[a, b]).not());
+                        }
+                    }
+                }
+                Sym::Struct { name: name.clone(), fields, set }
             }
             _ => self.opaque(ty),
         }
+    }
+
+    /// The value of an unset field of type `t`: the zero value, an empty message, or
+    /// null. `None` past the nesting limit, or for a struct with a field that must be set.
+    fn default_of(&self, t: &CelType, depth: usize) -> Option<Sym> {
+        let CelType::Struct(name) = t else { return default_sym(t) };
+        if depth >= 8 {
+            return None;
+        }
+        let sd = self.schema.structs.get(name)?;
+        let mut fields = BTreeMap::new();
+        let mut set = BTreeMap::new();
+        for f in &sd.fields {
+            if f.presence == Presence::Declared && !matches!(f.ty, CelType::Nullable(_)) {
+                return None;
+            }
+            fields.insert(f.name.clone(), self.default_of(&f.ty, depth + 1)?);
+            if f.presence == Presence::Explicit {
+                set.insert(f.name.clone(), ff());
+            }
+        }
+        Some(Sym::Struct { name: name.clone(), fields, set })
+    }
+
+    /// `has(s.field)` on a struct value, by the field's presence.
+    fn has_field(&mut self, name: &str, fields: &BTreeMap<String, Sym>, set: &BTreeMap<String, Bool>, field: &str) -> Option<Bool> {
+        if let Some(b) = set.get(field) {
+            return Some(b.clone());
+        }
+        let presence = self.schema.structs.get(name).and_then(|sd| sd.field(field)).map(|f| f.presence);
+        match presence {
+            Some(Presence::Implicit) => self.nonzero(fields.get(field)?),
+            _ => Some(Self::field_set(fields.get(field))),
+        }
+    }
+
+    /// Whether `v` differs from its type's zero value (`has()` of an implicit field).
+    fn nonzero(&mut self, v: &Sym) -> Option<Bool> {
+        let zero = Int::from_i64(0);
+        Some(match v {
+            Sym::Bool(b) => b.clone(),
+            Sym::Int(x) | Sym::Uint(x) => x.eq(&zero).not(),
+            Sym::Str(x) => x.eq(zutil::str_lit("")).not(),
+            Sym::List { slots, trunc, .. } => {
+                if *trunc {
+                    self.bounded = true;
+                }
+                or(&slots.iter().map(|(l, _)| l).collect::<Vec<_>>())
+            }
+            Sym::Map { slots, trunc, .. } => {
+                if *trunc {
+                    self.bounded = true;
+                }
+                or(&slots.iter().map(|(l, _, _)| l).collect::<Vec<_>>())
+            }
+            _ => return None,
+        })
     }
 
     fn numeric_constraints(&mut self, x: &Int, c: &Constraints) {
@@ -457,11 +545,20 @@ impl Encoder {
                     return self.opaque(ty);
                 };
                 let mut fields = BTreeMap::new();
+                let mut set = BTreeMap::new();
                 for f in &sd.fields {
                     let v = self.fresh(&f.ty);
+                    if f.presence == Presence::Explicit {
+                        let has = if matches!(f.ty, CelType::Nullable(_)) {
+                            Self::field_set(Some(&v))
+                        } else {
+                            Bool::new_const(self.fresh_name("has"))
+                        };
+                        set.insert(f.name.clone(), has);
+                    }
                     fields.insert(f.name.clone(), v);
                 }
-                Sym::Struct { name: name.clone(), fields }
+                Sym::Struct { name: name.clone(), fields, set }
             }
             _ => self.opaque(ty),
         }
@@ -507,11 +604,13 @@ impl Encoder {
                 let o = self.enc(c, operand);
                 let (is_null, inner) = o.v.unwrap_nullable();
                 match inner {
-                    Sym::Struct { fields, .. } => {
+                    Sym::Struct { name, fields, set } => {
                         let err = or(&[&o.err, &is_null]);
                         if *test_only {
-                            // a declared field is set unless it holds null
-                            return SV { v: Sym::Bool(Self::field_set(fields.get(field))), err };
+                            return match self.has_field(name, fields, set, field) {
+                                Some(h) => SV { v: Sym::Bool(h), err },
+                                None => self.approx(c, e, format!("has() on field '{field}' is not modeled")),
+                            };
                         }
                         match fields.get(field) {
                             Some(v) => SV { v: v.clone(), err },
@@ -598,22 +697,43 @@ impl Encoder {
                 SV { v: Sym::Map { slots, key: kt, val: vt, trunc: false }, err: or(&errs.iter().collect::<Vec<_>>()) }
             }
             ExprKind::Struct { type_name, fields } => {
+                let sd = self.schema.structs.get(type_name).cloned();
+                // fields left out hold their default; explicit ones are unset
                 let mut out = BTreeMap::new();
+                let mut set = BTreeMap::new();
+                for f in sd.iter().flat_map(|sd| &sd.fields) {
+                    let d = match f.presence {
+                        Presence::Declared => default_sym(&f.ty),
+                        _ => self.default_of(&f.ty, 0),
+                    };
+                    let d = d.unwrap_or_else(|| self.fresh(&f.ty));
+                    out.insert(f.name.clone(), d);
+                    if f.presence == Presence::Explicit {
+                        set.insert(f.name.clone(), ff());
+                    }
+                }
                 let mut errs = Vec::new();
                 for (name, v) in fields {
                     let sv = self.enc(c, v);
                     errs.push(sv.err);
-                    out.insert(name.clone(), sv.v);
-                }
-                if let Some(sd) = self.schema.structs.get(type_name).cloned() {
-                    for f in &sd.fields {
-                        if !out.contains_key(&f.name) {
-                            let d = default_sym(&f.ty).unwrap_or_else(|| self.fresh(&f.ty));
-                            out.insert(f.name.clone(), d);
+                    if let Some(sd) = &sd {
+                        // setting a oneof member unsets the others (the last one wins)
+                        if let Some((_, members)) = sd.oneof_of(name) {
+                            for m in members.iter().filter(|m| *m != name) {
+                                let ty = sd.field(m).map(|f| f.ty.clone()).unwrap_or(CelType::Dyn);
+                                let d = self.default_of(&ty, 0).unwrap_or_else(|| self.fresh(&ty));
+                                out.insert(m.clone(), d);
+                                set.insert(m.clone(), ff());
+                            }
+                        }
+                        if set.contains_key(name) {
+                            // an explicit field is set by any value but null
+                            set.insert(name.clone(), Self::field_set(Some(&sv.v)));
                         }
                     }
+                    out.insert(name.clone(), sv.v);
                 }
-                SV { v: Sym::Struct { name: type_name.clone(), fields: out }, err: or(&errs.iter().collect::<Vec<_>>()) }
+                SV { v: Sym::Struct { name: type_name.clone(), fields: out, set }, err: or(&errs.iter().collect::<Vec<_>>()) }
             }
             ExprKind::Comprehension(comp) => {
                 let mut range = self.enc(c, &comp.iter_range);
@@ -825,8 +945,14 @@ impl Encoder {
                 };
                 (Sym::Optional { has: and(&[has, &h2]), val: v2 }, and(&[has, &err]))
             }
-            Sym::Struct { fields, .. } => match fields.get(field) {
-                Some(f) => (Sym::Optional { has: tt(), val: Box::new(f.clone()) }, ff()),
+            Sym::Struct { name, fields, set } => match fields.get(field) {
+                Some(f) => {
+                    // a declared field is present even when null; others only when set
+                    let declared =
+                        self.schema.structs.get(name).and_then(|sd| sd.field(field)).is_none_or(|f| f.presence == Presence::Declared);
+                    let has = if declared { tt() } else { self.has_field(name, fields, set, field)? };
+                    (Sym::Optional { has, val: Box::new(f.clone()) }, ff())
+                }
                 None => (Sym::Optional { has: ff(), val: Box::new(self.fresh(&inner_ty)) }, ff()),
             },
             Sym::Map { slots, trunc, .. } => {
@@ -849,7 +975,10 @@ impl Encoder {
     /// `has(v.field)` on a non-optional value.
     fn select_test(&mut self, v: &Sym, field: &str) -> Option<Bool> {
         match v {
-            Sym::Struct { fields, .. } => Some(Self::field_set(fields.get(field))),
+            Sym::Struct { name, fields, set } => {
+                let (name, fields, set) = (name.clone(), fields.clone(), set.clone());
+                self.has_field(&name, &fields, &set, field)
+            }
             Sym::Map { slots, trunc, .. } => {
                 if *trunc {
                     self.bounded = true;
@@ -1735,6 +1864,8 @@ fn default_sym(t: &CelType) -> Option<Sym> {
         CelType::Int => Sym::Int(Int::from_i64(0)),
         CelType::Uint => Sym::Uint(Int::from_i64(0)),
         CelType::String => Sym::Str(ZStr::from("")),
+        CelType::Timestamp => Sym::Timestamp(Int::from_i64(0)),
+        CelType::Duration => Sym::Duration(Int::from_i64(0)),
         CelType::Nullable(_) | CelType::Null => Sym::Null,
         CelType::Optional(t) => Sym::Optional { has: ff(), val: Box::new(default_sym(t)?) },
         CelType::List(e) => Sym::List { slots: vec![], elem: (**e).clone(), trunc: false },
@@ -1819,9 +1950,10 @@ fn value_of(model: &Model, s: &Sym) -> Value {
                 .filter_map(|(_, k, v)| Some((Key::from_value(&value_of(model, k))?, value_of(model, v))))
                 .collect(),
         )),
-        Sym::Struct { name, fields } => Value::Struct(Arc::new(StructValue {
+        // an unset explicit field isn't stored
+        Sym::Struct { name, fields, set } => Value::Struct(Arc::new(StructValue {
             type_name: name.clone(),
-            fields: fields.iter().map(|(k, v)| (k.clone(), value_of(model, v))).collect(),
+            fields: fields.iter().filter(|(k, _)| set.get(*k).is_none_or(&boolean)).map(|(k, v)| (k.clone(), value_of(model, v))).collect(),
         })),
         Sym::Opaque { ty, .. } => match ty {
             CelType::Double => Value::Double(0.0),

@@ -35,9 +35,19 @@ Env(structs=[Struct("Order", [Field("total", T.int, Constraints(ge=0))])], order
 
 **Whole type systems.** To teach celspresso a type system such as an ORM or protobuf, write a `celspresso.adapters.TypeAdapter` and pass `Env(adapters=[...])`. Pydantic and dataclass support are built the same way.
 
+**Field presence.** A `schema.Field` can follow protobuf's presence rules with `presence=`:
+
+| `presence` | Input may omit it | Unset, it reads as | `has(m.f)` | Constraints apply |
+|---|---|---|---|---|
+| `"declared"` (default) | only if `Optional` | `null` | not `null` | always |
+| `"implicit"` | yes | its zero value | not zero | always |
+| `"explicit"` | yes (or `None`) | zero, an empty message, or `null` for `T.nullable` | was set | while set |
+
+Implicit fields are proto3 scalars, repeated fields and maps; explicit ones are messages, `optional` fields, oneof members and proto2 fields. A struct literal may leave implicit and explicit fields out. `Struct(..., oneofs={"kind": ["card", "iban"]})` makes explicit fields a oneof: an input may set at most one, and in a literal the last one set wins. Equality is protobuf equality, so `M{} == M{n: 0}` for an implicit `n` but not for an explicit one. Counterexamples leave unset explicit fields out.
+
 **Custom readers.** A field whose value isn't a plain attribute or key takes a `reader=` callable. Examples are a related-object manager or a renamed column.
 
-**Not yet supported:** protobuf messages and JSON values. Values typed `Any` are outside the subset, and the error asks for a concrete type.
+**Not yet supported:** generated protobuf classes (declare their shape with `celspresso.schema` for now) and JSON values. Values typed `Any` are outside the subset, and the error asks for a concrete type.
 
 ## The CEL subset
 
