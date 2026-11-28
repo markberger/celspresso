@@ -230,6 +230,13 @@ formatted into the `MM DD YY` boxes that forms use. The timestamp accessors
 
 ## API surface
 
+### Rule-file rough edges around tables
+- A quoted dotted rule name (`[rules."a.b"]`) is reported on the `[rules]` header's line:
+  `_toml_line` splits on `.` and ignores the quotes.
+- A table that is malformed in the *old* file (no `rows`, unknown keys) makes `diff` exit 2
+  instead of reporting the old rule as invalid, as it does for an old rule that doesn't
+  compile.
+
 ### `Env` and `Expr` aren't picklable
 The design says they pickle as (schema references, source), so `ProcessPoolExecutor`
 works. Neither defines `__reduce__`, and the Rust `Core` and `Program` can't be pickled.
