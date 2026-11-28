@@ -28,7 +28,10 @@ print(auto_refund.implies("order.total_cents <= 50000").counterexample)
 # order.days_since_delivery = 0, order.status = 'damaged', order.tier = 'standard', order.total_cents = 50001
 ```
 
-Every unit test passed. The prover found the gap in milliseconds: a damaged $500.01 order is auto-refunded with no cap.
+Every unit test passed. The prover found the gap in milliseconds: a damaged $500.01 order is auto-refunded with no cap. ([Full example below.](#quickstart))
+
+> [!NOTE]
+> celspresso is inspired by Google's post [*Securing the agentic era: introducing formal verification for CEL*](https://opensource.googleblog.com/2026/08/securing-the-agentic-era-introducing-formal-verification-for-cel.html).
 
 ## Highlights
 
@@ -37,14 +40,22 @@ Every unit test passed. The prover found the gap in milliseconds: a damaged $500
 - **A gate for rules you didn't write.** `check_rule` vets rules from customers, admin UIs or LLMs against the invariants you own, and explains every rejection.
 - **Rules that compute values.** Prove what every result satisfies, including structs a rule builds and decision tables.
 - **Behavioural code review.** `celspresso diff` shows what a rule change *does*, as concrete inputs whose answer flips, with Markdown and SARIF output for CI.
-- **Fast and exact.** A Rust core with Z3. Typical proofs take 2–20 ms, evaluation takes about 10 µs, and the GIL is released while solving.
+- **Fast and exact.** A Rust core with Z3. Typical proofs take milliseconds, evaluation takes about 10 µs, and the GIL is released while solving.
 
 ## Installation
 
 > [!WARNING]
 > celspresso is **pre-alpha**. It isn't on PyPI yet, and the API may change between commits.
 
-Build from source. You need stable Rust and [uv](https://docs.astral.sh/uv/). Z3 is downloaded and linked statically.
+Build from source. You need stable Rust. Z3 is downloaded and linked statically.
+
+To use it in your project:
+
+```sh
+pip install "celspresso[pydantic] @ git+https://github.com/markberger/celspresso"
+```
+
+To work on it, you also need [uv](https://docs.astral.sh/uv/):
 
 ```sh
 git clone https://github.com/markberger/celspresso && cd celspresso
@@ -79,7 +90,7 @@ Run it like any expression:
 
 ```python
 order = Order(total_cents=1200, days_since_delivery=3, status="damaged", tier="standard")
-auto_refund.evaluate({"order": order})
+print(auto_refund.evaluate({"order": order}))
 # True
 ```
 
@@ -88,7 +99,8 @@ Then ask it questions no test suite can answer:
 ```python
 # Finance's rule: never auto-refund more than $500.
 verdict = auto_refund.implies("order.total_cents <= 50000")
-verdict.status          # Status.REFUTED
+print(verdict.status)
+# Status.REFUTED
 print(verdict.counterexample)
 # order.days_since_delivery = 0, order.status = 'damaged', order.tier = 'standard', order.total_cents = 50001
 ```
@@ -194,7 +206,7 @@ print(env.check_rule("order.status == 'lost' && order.total_cents <= 20000 && or
 
 ### Rules that compute a value
 
-Many rules compute something: an amount, a queue name, or a decision with its parameters. A rule can return any type, including a struct it builds. `ensures` states what every result must satisfy, written over the inputs and `result`:
+Many rules compute something: an amount, a queue name, or a decision with its parameters. A rule can return any type, including a struct it builds; declare the struct's class with `Env(structs=[...])`. `ensures` states what every result must satisfy, written over the inputs and `result`:
 
 ```python
 class Decision(BaseModel):
@@ -254,7 +266,7 @@ Pass `default=...` to handle inputs no row matches. A table works anywhere a rul
 
 ### Let an LLM write rules, safely
 
-`env.describe()` gives a model everything it needs in one block of text: variables, field types and constraints, functions, and a CEL cheat sheet. The report from `check_rule` is plain text too, so the two make a repair loop:
+`env.describe()` gives a model everything it needs in one block of text: variables, field types and constraints, functions, definitions, and a CEL cheat sheet. The report from `check_rule` is plain text too, so the two make a repair loop:
 
 ```python
 spec = Spec(POLICY, must_allow=MUST_ALLOW, examples=golden_set)  # [(input, expected), ...]
@@ -275,6 +287,8 @@ Rules that live in your repository can be checked from the command line. A rule 
 
 ```toml
 # examples/refunds/rules.toml
+# Check every rule:      celspresso check examples/refunds/rules.toml
+# Review a change:       celspresso diff examples/refunds/rules.toml --against main --format markdown
 vars = { order = "models:Order" }
 
 [rules]
@@ -327,7 +341,7 @@ Both commands take `--format markdown` for a pull-request comment, `json`, or `s
 | [`cel-python`](https://github.com/cloud-custodian/cel-python) | ✓ | | |
 | **celspresso** | ✓ | ✓ | ✓ |
 
-A Rust core parses, type-checks and evaluates CEL, and encodes its exact semantics into [Z3](https://github.com/Z3Prover/z3). Proofs about numbers, enums, dates and string prefixes typically take 2–20 ms. Rules that mix `contains` and regexes can take hundreds of milliseconds, and some regex questions time out as `UNKNOWN`, never with a wrong answer.
+A Rust core parses, type-checks and evaluates CEL, and encodes its exact semantics into [Z3](https://github.com/Z3Prover/z3). Proofs about numbers, enums, dates and string prefixes or suffixes typically take 2–20 ms. Rules that mix `contains` and regexes can take hundreds of milliseconds, and some regex questions time out as `UNKNOWN`, never with a wrong answer.
 
 ## Documentation
 
@@ -345,15 +359,15 @@ A Rust core parses, type-checks and evaluates CEL, and encodes its exact semanti
 
 Issues and pull requests are welcome. A wrong verdict is the worst kind of bug: please report one with the smallest model and expression that reproduce it.
 
-- **Run the gate.** `scripts/check.sh` runs every lint, type-check and test gate CI runs.
+- **Run the gate.** `scripts/check.sh` runs every lint, type-check and test gate that CI runs.
 - **Install the hooks** once:
 
   ```sh
   uv run prek install && ln -sf ../../scripts/pre-push .git/hooks/pre-push
   ```
 
-  Commits then get file-hygiene, ruff and rustfmt fixes. Pushes run `scripts/check.sh --fast` on the pushed commit.
-- **Getting changes in.** Changes reach `main` through pull requests, and CI (`.github/workflows/ci.yml`) must pass before a merge.
+  Commits then get file-hygiene, ruff and rustfmt fixes. Pushes run `scripts/check.sh --fast` on the pushed commit, and are refused while the tree has uncommitted files.
+- **Getting changes in.** Changes reach `main` through pull requests. CI (`.github/workflows/ci.yml`) runs the full `scripts/check.sh` plus the tests on Python 3.10 and macOS, and must pass before a merge.
 
 ## License
 

@@ -113,8 +113,10 @@ Then it checks the whole table against `spec` as `check_rule` would. Each proble
 
 ## Your own building blocks
 
+Each of these returns a new `Env`, so reassign it: `env = env.define(...)`.
+
 - **`env.define(...)`** for named sub-expressions.
-- **`env.lookup(name, data)`** for constant lookup lists and maps, for example `env.lookup("vip", {"acme", "globex"})` for `x in vip`.
+- **`env.lookup(name, data)`** for constant lookup lists and maps, for example `env = env.lookup("vip", {"acme", "globex"})` for `x in vip`.
 - **`@function`** for Python functions. The prover never runs your Python while it solves. Each function is handled in one of three ways:
   - **Written in CEL**, so it is fully verified: `env.define("clamp", "v < 0 ? 0 : (v > 100 ? 100 : v)", params={"v": int})`, called as `clamp(x)`.
   - **Tabulated automatically** when every parameter is a `bool`, `Literal`, `Enum` or bounded int, with at most 1024 inputs in total. It is called once per input when declared, and is then known exactly. Opt out with `tabulate=False`.
@@ -124,7 +126,7 @@ Then it checks the whole table against `spec` as `check_rule` would. Each proble
 
 - **`RuleSet({...}).check_all(spec)`** vets every rule, tables included, and returns a result for each. A rule the spec doesn't fit comes back `invalid`. `unreachable()`, `may_error()` and `check_pairwise(...)` find dead, crashing and overlapping rules.
 - **`Env.from_model(Context)`** declares every field of a Pydantic model or dataclass as a variable.
-- **`env.assume("order.total_cents < 10000000")`** adds a standing fact that every proof may rely on.
+- **`env = env.assume("order.total_cents < 10000000")`** returns a new Env with a standing fact that every proof may rely on.
 
 ## Errors, debugging and tests
 
@@ -140,6 +142,7 @@ A rule file can be TOML, JSON, or YAML (YAML needs PyYAML). It names the variabl
 
 ```toml
 vars = { order = "models:Order" }     # module:attribute; or env = "policy:env" for a full Env
+assumptions = ["order.total_cents < 10000000"]   # optional: facts every check may rely on
 
 [rules]
 lost = "order.status == 'lost' && order.total_cents <= 20000"
@@ -183,7 +186,7 @@ Add `unique = true` to check that no two rows overlap. These two would fail it, 
 
 ### `celspresso check`
 
-`celspresso check rules.toml` runs `check_rule` on every rule and exits non-zero if any is rejected.
+`celspresso check rules.toml` runs `check_rule` on every rule and exits non-zero if any is rejected. `--rule NAME` (repeatable) checks only the named rules.
 
 ### `celspresso diff`
 
@@ -192,11 +195,12 @@ Add `unique = true` to check that no two rows overlap. These two would fail it, 
 - **Shared assumptions.** Old and new rules are compared only under the assumptions both versions share, so adding an assumption can't hide a change.
 - **Other edits are listed too.** These are edits to the invariants, `must_allow` and `ensures` entries, the result type (`returns`), the assumptions, and a table's `unique` setting. After any of them, every rule is rechecked, not just the added and changed ones. `--no-check` skips the checks.
 - **Undecided rewrites.** Rewrites the prover can't decide are reported as `undecided`, never as unchanged.
+- **Counterexamples.** `--limit N` sets how many inputs to show per changed rule (default 3).
 - **Renamed files.** A file renamed in git has no old version under its new path, so all its rules show as `added`.
 
 ### Output and exit status
 
-Both commands take `--format markdown` for a pull-request comment, `json`, or `sarif` for GitHub code scanning.
+Both commands take `--format markdown` for a pull-request comment, `json`, or `sarif` for GitHub code scanning, and `--timeout SECONDS` for each proof.
 
 - **0**: everything was proved.
 - **1**: either command can exit 1:
