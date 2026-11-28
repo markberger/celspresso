@@ -46,9 +46,9 @@ def test_map_keys_bool_literals_and_multiples_are_checked() -> None:
     assert kinds(r) == ["violates"]
     assert "each key of the result.m is one of" in str(r)
     assert check(Flag, "Flag{ok: o.total >= 0}").ok
-    assert "the result.ok is true fails" in str(check(Flag, "Flag{ok: o.total > 0}"))
+    assert "the result.ok is true must hold" in str(check(Flag, "Flag{ok: o.total > 0}"))
     assert check(Step, "Step{n: o.total * 5}").ok
-    assert "the result.n is a multiple of 5 fails" in str(check(Step, "Step{n: o.total}"))
+    assert "the result.n is a multiple of 5 must hold" in str(check(Step, "Step{n: o.total}"))
     # map keys are assumed of inputs too (the other checks never are)
     env = Env(k=Keyed)
     assert env.predicate("'a' in k.m").satisfiable().proved
@@ -152,7 +152,7 @@ def test_review_round_one_cases_are_unverified_or_checked() -> None:
     assert "multiple of 500" in str(check(Cents, "Cents{d: 100}"))
     assert check(Cents, "Cents{d: 500}").ok
     assert check(Nickel, "Nickel{d: o.total * 5}").ok
-    assert "multiple of 5 fails" in str(check(Nickel, "Nickel{d: 101}"))
+    assert "multiple of 5 must hold" in str(check(Nickel, "Nickel{d: 101}"))
 
     class Pred(BaseModel):
         n: Annotated[int, at.Predicate(lambda v: v > 10)]

@@ -891,7 +891,7 @@ class Env:
                     why = "the verifier can't bound the size of that value where the rule builds it"
                 problems.append(Problem("unverified", f"could not verify that {what}: {why}"))
             elif v.refuted:
-                msg = f"gives a result that isn't a valid {type_name(want)} {_when(v)}: {what} fails"
+                msg = f"gives a result that isn't a valid {type_name(want)} {_when(v)}: {what} must hold"
                 problems.append(Problem("violates", msg, None, v))
             elif v.unknown:
                 problems.append(Problem("unverified", f"could not verify that {what}: {v.reason}", None, v))

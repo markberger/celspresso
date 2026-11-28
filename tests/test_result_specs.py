@@ -226,7 +226,7 @@ def test_a_built_result_must_meet_its_class_constraints() -> None:
     assert env.check_rule("o.total", nonneg).ok
     many = "o.items.map(x, Tight{action: 'deny', amount: x - 1, tags: []})"
     r = tight.check_rule(many, Spec(returns=list[Tight]))
-    assert "each item of the result.amount >= 0 fails" in str(r)
+    assert "each item of the result.amount >= 0 must hold" in str(r)
     # the size of a list inside a struct inside a list isn't known statically: unverified
     assert kinds(r) == ["violates", "unverified", "unverified"]
     assert "can't bound the size" in str(r)
@@ -321,9 +321,9 @@ def test_built_results_check_exact_bounds_lengths_and_compare_enums_and_sets() -
     assert odd.check_rule(good, spec).ok, str(odd.check_rule(good, spec))
     # a tuple's length, and an int bound past 2**53, are checked exactly
     r = odd.check_rule(good.replace("[1, 2]", "[1, 2, 3]"), Spec(returns=Odd))
-    assert "the result.pair has size <= 2 fails" in str(r)
+    assert "the result.pair has size <= 2 must hold" in str(r)
     r = odd.check_rule(good.replace("9007199254740992", "9007199254740991"), Spec(returns=Odd))
-    assert "the result.big >= 9007199254740992 fails" in str(r)
+    assert "the result.big >= 9007199254740992 must hold" in str(r)
 
     # a bound a double can't hold is refused, never rounded
     class Inexact(BaseModel):
@@ -333,4 +333,4 @@ def test_built_results_check_exact_bounds_lengths_and_compare_enums_and_sets() -
         Env(i=Inexact)
     # a rule that reads no input says so
     const = env.check_rule("-1", Spec(returns=Annotated[int, Field(ge=0)]))
-    assert "isn't a valid int on every input: the result >= 0 fails" in str(const)
+    assert "isn't a valid int on every input: the result >= 0 must hold" in str(const)
