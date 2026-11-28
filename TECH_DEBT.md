@@ -93,6 +93,15 @@ first entry), which are exact only up to 2**53.
 
 ## Verifier
 
+### A built list of structs with list fields comes back unverified
+`[D{xs: o.small}]` with `returns=list[D]`, `o.small.map(x, D{xs: [x, x]})` and a nested
+`W{ds: [D{...}]}` give `unverified`: the generated `result.all(_r0, size(_r0.xs) <= 5)`
+fails the subset size check, because the items of a list the rule built aren't treated
+as bounded. That's an UNKNOWN on an in-subset rule.
+- *Fix:* bound the items of a built or comprehension-accumulated list in `sizes.rs` by
+  what built them, as is already done for a struct's fields. Also stop picking
+  `_check_fits`' message by matching "max_length" in the error text.
+
 ### The subset leaves out some useful formatting builtins
 Every `Env` accepts only celspresso's CEL subset (`crates/celspresso-verify/src/subset.rs`): builtins are
 allowed by overload id after probing, and everything else is a compile error. Left out

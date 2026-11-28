@@ -680,6 +680,21 @@ class Env:
                 expr = self._typed(expr, spec.returns)
         except CelError as e:
             return RuleCheck(src, None, (Problem("invalid", str(e)),))
+        if spec.returns is not None and expr._prog.output_type == "dyn":
+            # a dyn value (e.g. an optional) passes any type check, so returns can't hold
+            want = type_name(self._builder.copy().convert(spec.returns, "returns")[0])
+            msg = (
+                f"the rule gives {expr.output_type}, which has no definite type, so it "
+                f"can't be shown to be a {want}; "
+                "build the value directly instead of through optional or dyn"
+            )
+            return RuleCheck(src, expr, (Problem("invalid", msg),))
+        if (spec.ensures or not isinstance(expr, Predicate)) and self._result_taken():
+            msg = (
+                "this Env has a variable or definition named 'result', which is the name "
+                "ensures and result checks give the rule's value; rename it"
+            )
+            return RuleCheck(src, expr, (Problem("invalid", msg),))
         if not isinstance(expr, Predicate):
             # a rule that computes a value is accepted only by a spec that speaks of values,
             # so a gate written for true/false rules never passes one by accident
@@ -826,11 +841,7 @@ class Env:
         """For each named condition over `result` (the rule's value) and the inputs: the
         verdict that it holds wherever the rule has a value, or the condition's compile
         error."""
-        if "result" in self._vars or any(n == "result" for n, _, _ in self._defs):
-            raise ValueError(
-                "ensures refers to the rule's value as 'result', but this Env has a variable "
-                "or definition named 'result'"
-            )
+        assert not self._result_taken()  # check_rule reports this as a problem
         # `result`, typed as the rule's value, to compile the conditions with clear errors
         with_result = self._clone()
         with_result._vars["result"] = (expr._result_spec, None)
@@ -858,6 +869,9 @@ class Env:
                 continue
             out[name] = has_value.implies(holds, assuming=assuming, timeout=timeout)
         return out
+
+    def _result_taken(self) -> bool:
+        return "result" in self._vars or any(n == "result" for n, _, _ in self._defs)
 
     def _as_predicate(self, p: str | Predicate) -> Predicate:
         return self.predicate(p) if isinstance(p, str) else p
@@ -915,31 +929,49 @@ def _result_note(expr: Expr[Any], v: Verdict) -> str:
 
 
 def _same_result(got: Any, expected: Any) -> bool:
-    """Whether a rule's value is the expected one, at every level: booleans must match
-    exactly (True is not 1), and a struct matches an instance or a mapping of its fields."""
+    """Whether a rule's value is the expected one, at every level: types must match where
+    Python would blur them (True is not 1, 1.0 is not 1, a list is not a set), a set
+    matches its items in any order, and a struct matches an instance or a mapping of its
+    fields."""
     got, expected = _plain(got), _plain(expected)
-    if isinstance(got, (set, frozenset)) or isinstance(expected, (set, frozenset)):
-        # a set field matches its items in any order
-        if not isinstance(got, (set, frozenset, list, tuple)) or not isinstance(
-            expected, (set, frozenset, list, tuple)
-        ):
+    if isinstance(got, (set, frozenset)):
+        # a set result matches its items, written as a set or a list, in any order
+        if not isinstance(expected, (set, frozenset, list, tuple)):
             return False
-        rest = list(expected)
-        for a in got:
-            hit = next((i for i, b in enumerate(rest) if _same_result(a, b)), None)
-            if hit is None:
-                return False
-            rest.pop(hit)
-        return not rest
+        return _same_items(list(got), list(expected))
+    if isinstance(expected, (set, frozenset)):
+        return False  # order matters in a list result
     if isinstance(got, bool) or isinstance(expected, bool):
         return isinstance(got, bool) and isinstance(expected, bool) and got == expected
+    if isinstance(got, float) or isinstance(expected, float):
+        return isinstance(got, float) and isinstance(expected, float) and got == expected
     if isinstance(got, Mapping) and isinstance(expected, Mapping):
-        return got.keys() == expected.keys() and all(_same_result(got[k], expected[k]) for k in got)
+        if len(got) != len(expected):
+            return False
+        # keys compared exactly too ({True: 1} is not {1: 1}), then their values
+        for k, v in got.items():
+            hit = next((ek for ek in expected if _same_result(k, ek)), _MISSING)
+            if hit is _MISSING or not _same_result(v, expected[hit]):
+                return False
+        return True
     if isinstance(got, (list, tuple)) and isinstance(expected, (list, tuple)):
         return len(got) == len(expected) and all(
             _same_result(a, b) for a, b in zip(got, expected, strict=True)
         )
     return bool(got == expected)
+
+
+_MISSING = object()
+
+
+def _same_items(got: list[Any], expected: list[Any]) -> bool:
+    rest = list(expected)
+    for a in got:
+        hit = next((i for i, b in enumerate(rest) if _same_result(a, b)), None)
+        if hit is None:
+            return False
+        rest.pop(hit)
+    return not rest
 
 
 def _plain(value: Any) -> Any:

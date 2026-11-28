@@ -158,9 +158,12 @@ def test_fixed_point_results() -> None:
 
 def test_result_is_reserved_when_ensures_are_given() -> None:
     clash = Env(result=int)
-    with pytest.raises(ValueError, match="variable or definition named 'result'"):
-        clash.check_rule("result + 1", Spec(ensures=["result > 0"]))
-    assert clash.check_rule("result / 2", Spec(returns=int)).ok
+    r = clash.check_rule("result + 1", Spec(ensures=["result > 0"]))
+    assert kinds(r) == ["invalid"]
+    assert "named 'result'" in str(r)
+    # a value rule's result is checked against its type too, so the name is taken there
+    assert kinds(clash.check_rule("result / 2", Spec(returns=int))) == ["invalid"]
+    assert clash.check_rule("result > 2", Spec(require={"big": "result > 5"})).ok
 
 
 def test_structs_accepts_classes() -> None:
@@ -246,8 +249,34 @@ def test_examples_compare_nested_values_exactly() -> None:
 
 
 def test_result_may_not_be_a_definition_either() -> None:
-    with pytest.raises(ValueError, match="variable or definition named 'result'"):
-        env.define("result", "1").check_rule("o.total", Spec(ensures=["result > 0"]))
+    r = env.define("result", "1").check_rule("o.total", Spec(ensures=["result > 0"]))
+    assert kinds(r) == ["invalid"]
+    assert "named 'result'" in str(r)
+
+
+def test_a_result_without_a_definite_type_never_meets_returns() -> None:
+    # an optional is dyn, which would pass any type check
+    for rule, returns in [
+        ("optional.of(o.total)", Decision),
+        ("o.total > 5 ? optional.of(1) : optional.none()", int),
+    ]:
+        r = env.check_rule(rule, Spec(returns=returns))
+        assert kinds(r) == ["invalid"], str(r)
+        assert "no definite type" in str(r)
+
+
+def test_examples_dont_blur_types_python_equates() -> None:
+    def ok(rule: str, returns: object, expected: object) -> bool:
+        return env.check_rule(rule, Spec(returns=returns, examples=[(LOST, expected)])).ok
+
+    # a list result keeps its order, so a set never stands for it
+    assert not ok("[o.total, 1]", list[int], {1, 10})
+    assert ok("[o.total, 1]", list[int], [10, 1])
+    # map keys compare exactly: True is not 1
+    assert not ok("{1: o.total}", dict[int, int], {True: 10})
+    assert ok("{1: o.total}", dict[int, int], {1: 10})
+    # an int result is not a float
+    assert not ok("o.total", int, 10.0)
 
 
 def test_fields_of_a_built_struct_are_bounded_by_what_built_them() -> None:
