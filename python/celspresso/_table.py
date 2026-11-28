@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import combinations
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from ._env import Problem, RuleCheck
-from ._errors import CelError
+from ._env import Predicate, Problem, RuleCheck, _failure
+from ._errors import CelError, CelEvaluationError, CelTypeError, _CompileFailure
 from ._spec import Spec
 
 if TYPE_CHECKING:
-    from ._env import Env, Expr, Predicate
+    from ._env import Env, Expr
     from ._verdict import Verdict
 
 
@@ -30,17 +31,38 @@ class Row:
             raise TypeError(f"a table row's when and then are CEL strings, got {self.when!r}, {self.then!r}")
 
 
-class TableRowError(CelError):
-    """A row's condition or result (or the default) doesn't compile. The message names
-    the row; the compile error itself is `__cause__`."""
+TablePart = Literal["when", "then", "default"]
 
 
-class NoRowMatches(CelError, LookupError):
-    """`DecisionTable.evaluate` was given an input that no row matches (and there's no default)."""
+class TableRowError(CelTypeError):
+    """A row's condition or result, or the table's default, doesn't compile.
+
+    A CelTypeError, so code that catches compile errors catches this too. `row` names the
+    row (None for the default) and `part` says which text failed; `source` and
+    `diagnostics` are that text's own, and `__cause__` is the original error."""
+
+    def __init__(self, row: str | None, part: TablePart, cause: _CompileFailure) -> None:
+        self.row = row
+        self.part = part
+        self.source = cause.source
+        self.diagnostics = cause.diagnostics
+        what = {"when": "condition", "then": "result", "default": ""}[part]
+        where = "the default" if row is None else f"{row}'s {what}"
+        CelError.__init__(self, f"{where}: {cause}")
 
 
+class NoRowMatches(CelEvaluationError, LookupError):
+    """`DecisionTable.evaluate` was given an input that no row matches (and there's no
+    default). A CelEvaluationError, like any other evaluation failure."""
+
+    def __init__(self) -> None:
+        msg = "no row of the table matches this input"
+        super().__init__(msg, 0, (0, 0), msg)
+
+
+@dataclass(frozen=True, eq=False, init=False)
 class DecisionTable:
-    """A first-match decision table, built with `Env.decision_table`.
+    """A first-match decision table, built with `Env.decision_table`. Immutable.
 
     It is one CEL expression (`source`, `expr`), so everything that works on a rule
     works on it: `check` vets it against a `Spec` like `Env.check_rule`, and also
@@ -49,64 +71,78 @@ class DecisionTable:
     rows match the same input.
     """
 
+    env: Env
+    rows: tuple[Row, ...]
+    default: str | None
+    unique: bool
+    source: str
+
     def __init__(
         self,
         env: Env,
         rows: Sequence[Row | tuple[str, str]] | Mapping[str, tuple[str, str]],
-        default: str | None = None,
         *,
+        default: str | None = None,
         unique: bool = False,
     ) -> None:
-        self.env = env
-        self.rows = _rows(rows)
-        if not self.rows:
+        parsed = _rows(rows)
+        if not parsed:
             raise ValueError("a table needs at least one row")
-        names = [r.name for r in self.rows]
+        names = [r.name for r in parsed]
         if len(set(names)) != len(names):
             raise ValueError(f"row names must be distinct: {names}")
-        self.default = default
-        self.unique = unique
-        self.source = _source(self.rows, default)
-        self._expr: Expr[Any] | None = None
-        self._compiled: list[tuple[Predicate, Expr[Any]]] | None = None
+        object.__setattr__(self, "env", env)
+        object.__setattr__(self, "rows", parsed)
+        object.__setattr__(self, "default", default)
+        object.__setattr__(self, "unique", unique)
+        object.__setattr__(self, "source", _source(parsed, default))
 
     def __repr__(self) -> str:
-        return f"DecisionTable({len(self.rows)} rows{', default' if self.default is not None else ''})"
+        n = len(self.rows)
+        return (
+            f"DecisionTable({n} row{'s' if n != 1 else ''}{', default' if self.default is not None else ''})"
+        )
 
-    @property
+    @cached_property
     def expr(self) -> Expr[Any]:
         """The whole table as one compiled expression. With no default, an input that
-        no row matches makes it fail (an index-out-of-range error)."""
-        if self._expr is None:
-            self._parts()  # an error names the row, not a position in the generated source
-            self._expr = self.env.compile(self.source)
-        return self._expr
+        no row matches makes it fail (an index-out-of-range error; `evaluate` raises
+        NoRowMatches instead). Raises TableRowError for a part that doesn't compile."""
+        self._parts  # noqa: B018 - an error names the row, not a position in the generated source
+        if self.default is not None:
+            try:
+                self.env.compile(self.default)
+            except _CompileFailure as e:
+                raise TableRowError(None, "default", e) from e
+        return self.env.compile(self.source)
 
+    @cached_property
     def _parts(self) -> list[tuple[Predicate, Expr[Any]]]:
-        """Each row's compiled `when` and `then`; a CelError names the row."""
-        if self._compiled is None:
-            parts = []
-            for row in self.rows:
-                for what, src in (("condition", row.when), ("result", row.then)):
-                    try:
-                        compiled = self.env.predicate(src) if what == "condition" else self.env.compile(src)
-                    except CelError as e:
-                        raise TableRowError(f"{row.name}'s {what}: {e}") from e
-                    parts.append(compiled)
-            self._compiled = list(zip(parts[::2], parts[1::2], strict=True))  # type: ignore[arg-type]
-        return self._compiled
+        """Each row's compiled `when` and `then`; a TableRowError names the row."""
+        out = []
+        for row in self.rows:
+            try:
+                when = self.env.predicate(row.when)
+            except _CompileFailure as e:
+                raise TableRowError(row.name, "when", e) from e
+            try:
+                then = self.env.compile(row.then)
+            except _CompileFailure as e:
+                raise TableRowError(row.name, "then", e) from e
+            out.append((when, then))
+        return out
 
     def evaluate(self, data: Mapping[str, Any]) -> Any:
         """What the table gives on `data`: the result of the first row whose `when` holds,
         else the default. Raises NoRowMatches when nothing matches and there's no default."""
         expr = self.expr
         if self.default is None and self.matching_row(data) is None:
-            raise NoRowMatches("no row of the table matches this input")
+            raise NoRowMatches
         return expr.evaluate(data)
 
     def matching_row(self, data: Mapping[str, Any]) -> str | None:
         """The name of the row that decides `data` (None: no row, so the default)."""
-        for row, (when, _) in zip(self.rows, self._parts(), strict=True):
+        for row, (when, _) in zip(self.rows, self._parts, strict=True):
             if when.evaluate(data):
                 return row.name
         return None
@@ -118,40 +154,40 @@ class DecisionTable:
         timeout: float | None = None,
     ) -> RuleCheck:
         """Vet the table: its structure (see the class), then the whole table as a rule
-        with `Env.check_rule`. Problems name the row they concern."""
+        with `Env.check_rule`. Each problem's `row` names the row it concerns.
+
+        A table that computes a value, checked with a spec that says nothing about values
+        (no `returns`, `ensures`, `invariants` or `must_allow`), gets only the structural
+        checks and a check that it never fails."""
         spec = spec if isinstance(spec, Spec) else Spec(spec)
         assuming = spec.assumptions
         try:
-            whens = [w for w, _ in self._parts()]
-            if self.default is not None:
-                try:
-                    self.env.compile(self.default)
-                except CelError as e:
-                    raise TableRowError(f"the default: {e}") from e
-            self.expr  # noqa: B018 - every result has one type
+            whens = [w for w, _ in self._parts]
+            expr = self.expr  # every result has one type
         except CelError as e:
             return RuleCheck(self.source, None, (Problem("invalid", str(e)),))
         problems: list[Problem] = []
 
-        def undecided(what: str, v: Verdict) -> None:
-            problems.append(Problem("unverified", f"could not decide whether {what}: {v.reason}", None, v))
+        def undecided(what: str, v: Verdict, row: str | None = None) -> None:
+            msg = f"could not decide whether {what}: {v.reason}"
+            problems.append(Problem("unverified", msg, None, v, row))
 
         any_row = _any(whens)
         for i, (row, w) in enumerate(zip(self.rows, whens, strict=True)):
             first = w if i == 0 else self.env.predicate(f"{_wrap(w.source)} && !({_any(whens[:i])})")
             v = first.satisfiable(assuming=assuming, timeout=timeout)
             if v.unknown:
-                undecided(f"{row.name} can match", v)
+                undecided(f"{row.name} can match", v, row.name)
             elif v.refuted:
                 why = ""
                 if i > 0 and w.satisfiable(assuming=assuming, timeout=timeout).proved:
                     # earlier rows decide every input it matches, unless a condition fails first
                     earlier = self.env.predicate(_any(whens[:i]))
                     catch = w.implies(earlier, assuming=assuming, timeout=timeout).proved
-                    plural = i > 1
-                    verb = ("catch" if plural else "catches") if catch else "catch or fail on"
+                    verb = ("catch" if i > 1 else "catches") if catch else "catch or fail on"
                     why = f": {_names(self.rows[:i])} {verb} every input it matches"
-                problems.append(Problem("shadowed", f"{row.name} never decides anything{why}", None, v))
+                msg = f"{row.name} never decides anything{why}"
+                problems.append(Problem("shadowed", msg, None, v, row.name))
         if self.default is None:
             # a condition that fails counts as no match: the table fails there too
             cover = self.env.predicate(any_row).always_true(assuming=assuming, timeout=timeout)
@@ -168,34 +204,37 @@ class DecisionTable:
         else:
             gap = self.env.predicate(f"!(\n{any_row}\n)").satisfiable(assuming=assuming, timeout=timeout)
             if gap.unknown:
-                undecided("the default is ever used", gap)
+                undecided("the default is ever used", gap, "the default")
             elif gap.refuted:
-                problems.append(
-                    Problem(
-                        "shadowed",
-                        "the default is never used: on every input a row matches (or a condition fails)",
-                        None,
-                        gap,
-                    )
-                )
+                msg = "the default is never used: on every input a row matches (or a condition fails)"
+                problems.append(Problem("shadowed", msg, None, gap, "the default"))
         if self.unique:
             for (a, wa), (b, wb) in combinations(zip(self.rows, whens, strict=True), 2):
                 v = self.env.predicate(f"{_wrap(wa.source)} && {_wrap(wb.source)}").satisfiable(
                     assuming=assuming, timeout=timeout
                 )
                 if v.unknown:
-                    undecided(f"{a.name} and {b.name} overlap", v)
+                    undecided(f"{a.name} and {b.name} overlap", v, b.name)
                 elif v.proved:
-                    problems.append(
-                        Problem("overlap", f"{a.name} and {b.name} both match {_when(v)}", None, v)
-                    )
+                    msg = f"{a.name} and {b.name} both match {_when(v)}"
+                    problems.append(Problem("overlap", msg, None, v, b.name))
         # the table as one rule. Without a default, the inputs on which no row's condition
         # is true were all reported above (they only fail), so the rule's own checks are
         # over the rest: assuming some condition is true drops nothing unreported
         whole = spec if self.default is not None else spec.assuming(any_row)
-        rule = self.env.check_rule(self.source, whole, timeout=timeout)
-        problems += [self._attribute(p) for p in rule.problems]
-        return RuleCheck(self.source, rule.rule, tuple(problems))
+        speaks_of_values = whole.returns is not None or any(
+            (whole.ensures, whole.invariants, whole.must_allow, whole.examples)
+        )
+        if isinstance(expr, Predicate) or speaks_of_values:
+            rule = self.env.check_rule(self.source, whole, timeout=timeout)
+            problems += [self._attribute(p) for p in rule.problems]
+            return RuleCheck(self.source, rule.rule, tuple(problems))
+        v = expr.never_errors(assuming=whole.assumptions, timeout=timeout)
+        if v.refuted:
+            problems.append(self._attribute(Problem("may_error", f"evaluation {_failure(expr, v)}", None, v)))
+        elif v.unknown:
+            problems.append(Problem("unverified", f"could not verify that the table never fails: {v.reason}"))
+        return RuleCheck(self.source, expr, tuple(problems))
 
     def _attribute(self, p: Problem) -> Problem:
         """`p`, naming the row that decides its counterexample."""
@@ -207,7 +246,7 @@ class DecisionTable:
         except Exception:  # noqa: BLE001 - a nicety; the witness is the evidence
             return p
         where = name if name is not None else "the default"
-        return Problem(p.kind, f"{where}: {p.message}", p.invariant, p.verdict)
+        return Problem(p.kind, f"{where}: {p.message}", p.condition, p.verdict, where)
 
 
 def _rows(rows: Sequence[Row | tuple[str, str]] | Mapping[str, tuple[str, str]]) -> tuple[Row, ...]:

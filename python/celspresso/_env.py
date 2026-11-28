@@ -421,8 +421,9 @@ class Env:
         e._build()
         return e
 
-    def table(self, name: str, data: Iterable[Any] | Mapping[Any, Any]) -> Env:
-        """Return a new Env with a constant lookup table (a set/list or a mapping)."""
+    def lookup(self, name: str, data: Iterable[Any] | Mapping[Any, Any]) -> Env:
+        """Return a new Env with a constant named `name`: a lookup list (from a set or list,
+        sorted) or map, e.g. `env.lookup("vip", {"acme", "globex"})` for `x in vip`."""
         if isinstance(data, Mapping):
             return self.define(name, cel_literal(dict(data)))
         return self.define(name, cel_literal(sorted(set(data), key=repr)))
@@ -660,8 +661,8 @@ class Env:
     def decision_table(
         self,
         rows: Sequence[Row | tuple[str, str]] | Mapping[str, tuple[str, str]],
-        default: str | None = None,
         *,
+        default: str | None = None,
         unique: bool = False,
     ) -> DecisionTable:
         """A first-match decision table: `rows` of `(when, then)` (or `Row`s, or a mapping
@@ -671,11 +672,11 @@ class Env:
         table against `spec` like `check_rule`."""
         from ._table import DecisionTable
 
-        return DecisionTable(self, rows, default, unique=unique)
+        return DecisionTable(self, rows, default=default, unique=unique)
 
     def check_rule(
         self,
-        rule: str | Expr[Any],
+        rule: str | Expr[Any] | DecisionTable,
         spec: Spec | Mapping[str, str | Predicate] | Iterable[str | Predicate] = (),
         *,
         timeout: float | None = None,
@@ -686,19 +687,25 @@ class Env:
         Checks, in order: it compiles (to the spec's `returns` type, if it names one);
         nothing in it is a likely mistake (see `Expr.warnings`); it gives the expected
         result on every example; a true/false rule can fire at all; it can't fail at
-        runtime; it implies every invariant (what it must never allow); every `require`
+        runtime; it implies every invariant (what it must never allow); every `must_allow`
         case implies it (what it must allow); and its result meets every `ensures`
-        condition. Invariants and `ensures` keep a rule safe, `require` and `examples`
+        condition. Invariants and `ensures` keep a rule safe, `must_allow` and `examples`
         keep it useful: without them a rule that allows almost nothing passes. A check
         that comes back UNKNOWN is a problem too, so `.ok` means *proved*.
 
         A rule may compute any value, not just true or false: an amount, a label, or a
         struct such as `Decision{action: 'refund', amount: ...}` (declare its class with
-        `Env(structs=[Decision])`). Invariants and `require` apply only to true/false
+        `Env(structs=[Decision])`). Invariants and `must_allow` apply only to true/false
         rules; say what any other result must satisfy with `ensures`.
         """
         if not isinstance(spec, Spec):
             spec = Spec(spec)
+        from ._table import DecisionTable
+
+        if isinstance(rule, DecisionTable):
+            if rule.env._fingerprint != self._fingerprint:
+                raise ValueError("check_rule was given a table built in a different Env")
+            return rule.check(spec, timeout=timeout)
         # this env's own assumptions apply even to a rule compiled in a sibling Env
         assuming = (*self._assumptions, *spec.assumptions)
         src = rule if isinstance(rule, str) else rule.source
@@ -728,9 +735,9 @@ class Env:
         if not isinstance(expr, Predicate):
             # a rule that computes a value is accepted only by a spec that speaks of values,
             # so a gate written for true/false rules never passes one by accident
-            if spec.invariants or spec.require:
+            if spec.invariants or spec.must_allow:
                 msg = (
-                    f"the rule gives {expr.output_type}, not true or false: invariants and require "
+                    f"the rule gives {expr.output_type}, not true or false: invariants and must_allow "
                     "apply only to true/false rules (say what its result must satisfy with ensures)"
                 )
                 return RuleCheck(src, expr, (Problem("invalid", msg),))
@@ -758,8 +765,8 @@ class Env:
                 why = f"example {i} should give {expected!r}, but the rule gives {got!r}"
                 problems.append(Problem("wrong_example", why))
 
-        def undecided(what: str, v: Verdict, invariant: str | None = None) -> None:
-            problems.append(Problem("unverified", f"could not verify {what}: {v.reason}", invariant, v))
+        def undecided(what: str, v: Verdict, condition: str | None = None) -> None:
+            problems.append(Problem("unverified", f"could not verify {what}: {v.reason}", condition, v))
 
         if isinstance(expr, Predicate):
             v = expr.satisfiable(assuming=assuming, timeout=timeout)
@@ -790,7 +797,7 @@ class Env:
                     )
                 elif v.unknown:
                     undecided(f"'{name}'", v, name)
-            for name, req in spec.require.items():
+            for name, req in spec.must_allow.items():
                 v = self._as_predicate(req).implies(expr, assuming=assuming, timeout=timeout)
                 if v.refuted:
                     msg = f"too narrow: doesn't allow '{name}', e.g. when {v.counterexample}"
@@ -1349,12 +1356,18 @@ _CEL_REFERENCE = """CEL quick reference:
 
 @dataclass(frozen=True)
 class Problem:
-    """One reason a rule was not accepted. `verdict` holds the evidence, when there is one."""
+    """One reason a rule was not accepted.
+
+    `condition` names the spec entry it concerns (an invariant, a `must_allow` case or an
+    `ensures` condition), `verdict` holds the evidence when there is one, and `row` names
+    the decision-table row it concerns ("the default" for a table's default).
+    """
 
     kind: ProblemKind
     message: str
-    invariant: str | None = None
+    condition: str | None = None
     verdict: Verdict | None = None
+    row: str | None = None
 
 
 @dataclass(frozen=True)

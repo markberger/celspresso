@@ -58,7 +58,7 @@ def test_violations_name_the_invariant_and_show_relevant_values() -> None:
     r = env.check_rule("p.status == 'provisional' && p.applied_on.daysUntil(today) <= 60", INVARIANTS)
     assert kinds(r) == ["violates"] * 3
     p = r.problems[0]
-    assert p.invariant == "license is current"
+    assert p.condition == "license is current"
     assert p.verdict is not None
     assert p.verdict.refuted
     assert "p.status = 'provisional'" in p.message
@@ -68,7 +68,7 @@ def test_violations_name_the_invariant_and_show_relevant_values() -> None:
 def test_invariants_may_be_unnamed_predicates() -> None:
     inv = env.predicate("p.oig_cleared")
     r = env.check_rule("p.status == 'credentialed'", [inv])
-    assert [p.invariant for p in r.problems] == ["p.oig_cleared"]
+    assert [p.condition for p in r.problems] == ["p.oig_cleared"]
 
 
 def test_dead_and_crashing_rules() -> None:
@@ -131,7 +131,7 @@ def test_witness_dates_are_near_today() -> None:
     assert "p.license_expires = " in str(v)
 
 
-# -- useful, not just safe: require=, examples=, warnings -------------------------
+# -- useful, not just safe: must_allow=, examples=, warnings -------------------------
 
 NARROW = SAFE + " && p.malpractice_claims == 7 && p.work_gap_months == 3"
 MUST_ALLOW = {
@@ -166,14 +166,14 @@ EXAMPLES = [
 def test_require_catches_rules_too_narrow_to_be_useful() -> None:
     # safe, so the invariants alone accept it, but it allows almost nobody
     assert env.check_rule(NARROW, INVARIANTS).ok
-    r = env.check_rule(NARROW, Spec(INVARIANTS, require=MUST_ALLOW))
+    r = env.check_rule(NARROW, Spec(INVARIANTS, must_allow=MUST_ALLOW))
     assert kinds(r) == ["too_narrow"]
-    assert r.problems[0].invariant == "clean credentialed MDs"
+    assert r.problems[0].condition == "clean credentialed MDs"
     assert "too narrow: doesn't allow 'clean credentialed MDs', e.g. when" in str(r)
-    assert Spec(INVARIANTS, require=MUST_ALLOW).check(env.predicate(SAFE)).ok
+    assert Spec(INVARIANTS, must_allow=MUST_ALLOW).check(env.predicate(SAFE)).ok
     # unnamed requirements are keyed by their source
-    r = env.check_rule("p.oig_cleared && p.board_certified", Spec(require=["p.oig_cleared"]))
-    assert r.problems[0].invariant == "p.oig_cleared"
+    r = env.check_rule("p.oig_cleared && p.board_certified", Spec(must_allow=["p.oig_cleared"]))
+    assert r.problems[0].condition == "p.oig_cleared"
 
 
 def test_examples_are_replayed() -> None:

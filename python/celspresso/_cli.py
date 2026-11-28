@@ -11,7 +11,7 @@ A rule file (TOML, JSON, or YAML when PyYAML is installed) names its variables a
     [invariants]                             # what no rule may ever allow
     capped = "order.total_cents <= 50000"
 
-    [require]                                # what each rule must allow
+    [must_allow]                             # what each rule must allow
     damaged_recent = "order.status == 'damaged' && order.days_since_delivery <= 7"
 
 Rules may compute a value instead (an amount, a label, a struct). Say what every result
@@ -30,7 +30,7 @@ must satisfy with `ensures`, over the inputs and `result`::
     [ensures]
     capped = "result.amount <= order.total_cents"
 
-Invariants and require entries apply only to true/false rules.
+Invariants and must_allow cases apply only to true/false rules.
 
 A rule may be a decision table: rows tried in order, the first match giving the result::
 
@@ -45,7 +45,7 @@ Exit status:
 - 0: everything was proved.
 - 1: a rule has problems. For `check`, a rule was rejected. For `diff`, a rule in the new
   file is invalid or undecided, or fails its check; with `--fail-on-change`, also any
-  change to a rule's behaviour, the spec (invariants, require, ensures, returns) or an
+  change to a rule's behaviour, the spec (invariants, must_allow, ensures, returns) or an
   assumption.
 - 2: the command line or the file can't be used (including a file with no rules), or
   celspresso itself failed.
@@ -79,12 +79,12 @@ if TYPE_CHECKING:
 __all__ = ["main"]
 
 _TYPES: dict[str, Any] = {"int": int, "str": str, "bool": bool}
-_SECTIONS = ("rules", "invariants", "require", "ensures")
-_CONDITIONS = ("invariants", "require", "ensures")
+_SECTIONS = ("rules", "invariants", "must_allow", "ensures")
+_CONDITIONS = ("invariants", "must_allow", "ensures")
 _SINGULAR = {
     "rules": "rule",
     "invariants": "invariant",
-    "require": "require",
+    "must_allow": "must_allow",
     "ensures": "ensures",
     "returns": "returns",
     "assumptions": "assumption",
@@ -105,7 +105,7 @@ class RuleFile:
     env: Env
     rules: dict[str, str]
     invariants: dict[str, str] = field(default_factory=dict)
-    require: dict[str, str] = field(default_factory=dict)
+    must_allow: dict[str, str] = field(default_factory=dict)
     ensures: dict[str, str] = field(default_factory=dict)
     assumptions: list[str] = field(default_factory=list)
     returns: str | None = None  # as written in the file
@@ -114,11 +114,11 @@ class RuleFile:
 
     @property
     def spec(self) -> Spec:
-        """The file's invariants, require and ensures entries, result type and
+        """The file's invariants, must_allow and ensures entries, result type and
         assumptions, as one Spec."""
         return Spec(
             self.invariants,
-            require=self.require,
+            must_allow=self.must_allow,
             ensures=self.ensures,
             returns=self.returns_type,
             assumptions=self.assumptions,
@@ -126,7 +126,7 @@ class RuleFile:
 
     def line_of(self, name: str, section: str = "rules") -> int:
         """The 1-based line that defines `name` in `section` ("rules", "invariants",
-        "require", or "assumptions" with the assumption's text as `name`). Falls back to
+        "must_allow", or "assumptions" with the assumption's text as `name`). Falls back to
         the section's own line, then to 1. Best effort for YAML and JSON."""
         if section == "assumptions":
             return _assumption_line(self.text.splitlines(), name)
@@ -337,7 +337,7 @@ def _table(env: Env, v: dict[str, Any], where: str) -> DecisionTable:
     if not isinstance(unique, bool):
         raise UsageError(f"{where}: unique must be true or false")
     try:
-        return DecisionTable(env, out, default, unique=unique)
+        return DecisionTable(env, out, default=default, unique=unique)
     except ValueError as e:
         raise UsageError(f"{where}: {e}") from None
 
@@ -380,7 +380,7 @@ def _add_import_paths(path: str) -> None:
 def load(path: str, *, text: str | None = None, env: Env | None = None, validate: bool = True) -> RuleFile:
     """Read a rule file. `text` overrides the file's contents (an older git revision),
     and `env` reuses an Env instead of building the file's own. With `validate`, every
-    invariant, require entry and assumption must compile (rules, and ensures entries,
+    invariant, must_allow entry and assumption must compile (rules, and ensures entries,
     which depend on a rule's result, are reported per rule)."""
     if text is None:
         try:
@@ -406,7 +406,7 @@ def load(path: str, *, text: str | None = None, env: Env | None = None, validate
         env=env,
         rules={},
         invariants=_strings(data, "invariants", path),
-        require=_strings(data, "require", path),
+        must_allow=_strings(data, "must_allow", path),
         ensures=_strings(data, "ensures", path),
         assumptions=assumptions,
         returns=returns,
@@ -422,7 +422,7 @@ def load(path: str, *, text: str | None = None, env: Env | None = None, validate
             ) from None
     if validate:
         conditions = [
-            *((f"[{s}] {k}", v) for s in ("invariants", "require") for k, v in getattr(rf, s).items()),
+            *((f"[{s}] {k}", v) for s in ("invariants", "must_allow") for k, v in getattr(rf, s).items()),
             *((f"assumptions[{i}]", a) for i, a in enumerate(assumptions)),
         ]
         for where, source in conditions:
@@ -494,7 +494,7 @@ class Example:
 class Change:
     """One entry of a diff. For a rule (`section="rules"`): how its behaviour changed, one
     of added, removed, changed, unchanged, undecided or invalid. For an invariant, a
-    require or ensures entry, the result type or an assumption: added, removed or
+    must_allow or ensures entry, the result type or an assumption: added, removed or
     changed (assumptions, a list, are named by their text and are only ever added or
     removed)."""
 
@@ -530,9 +530,10 @@ def _compile(
 
 def run_diff(old: RuleFile, new: RuleFile, *, limit: int = 3, timeout: float | None = None) -> list[Change]:
     """Every rule in either file with its behaviour change, then every edit to the
-    invariants, require and ensures entries, result type and assumptions. Both versions of a rule are compiled
-    against the new file's Env and compared under the assumptions the two files share
-    (an assumption added in the new file can't hide a change)."""
+    invariants, must_allow and ensures entries, result type and assumptions. Both
+    versions of a rule are compiled against the new file's Env and compared under the
+    assumptions the two files share (an assumption added in the new file can't hide a
+    change)."""
     shared = [a for a in new.assumptions if a in old.assumptions]
     out = [
         _rule_change(
@@ -610,8 +611,10 @@ _LEVEL = {"suspicious": "warning", "unverified": "warning"}
 
 def _problem_json(p: Problem) -> dict[str, Any]:
     d: dict[str, Any] = {"kind": p.kind, "message": p.message}
-    if p.invariant is not None:
-        d["condition"] = p.invariant
+    if p.condition is not None:
+        d["condition"] = p.condition
+    if p.row is not None:
+        d["row"] = p.row
     if p.verdict is not None and p.verdict.witness is not None:
         d["example"] = _jsonable(p.verdict.witness.relevant)
     return d

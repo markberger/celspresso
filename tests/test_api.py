@@ -314,7 +314,7 @@ def test_dataclass_schema() -> None:
 
 
 def test_define_and_table(env: Env) -> None:
-    e = env.define("adult", "user.age >= 18").table("staff_roles", {"admin", "ops"})
+    e = env.define("adult", "user.age >= 18").lookup("staff_roles", {"admin", "ops"})
     p = e.predicate("adult && user.roles.exists(r, r in staff_roles)")
     assert p.evaluate({"user": U(age=40, roles=["ops"])}) is True
     assert p.implies("user.age >= 18").proved

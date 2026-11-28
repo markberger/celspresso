@@ -236,9 +236,9 @@ def test_require_problems_show_once_no_row_matches_is_fixed() -> None:
     # without a default, inputs no row matches are reported as no_match only: the rule's own
     # checks assume some row matches, so too_narrow hides behind the gap
     t = X.decision_table([("x > 0", "true")])
-    assert kinds(t.check(Spec(require={"low": "x < -5"}))) == ["no_match"]
+    assert kinds(t.check(Spec(must_allow={"low": "x < -5"}))) == ["no_match"]
     t = X.decision_table([("x > 0", "true")], default="false")
-    assert kinds(t.check(Spec(require={"low": "x < -5"}))) == ["too_narrow"]
+    assert kinds(t.check(Spec(must_allow={"low": "x < -5"}))) == ["too_narrow"]
 
 
 def test_an_explicit_name_may_not_collide_with_a_default_one() -> None:
@@ -258,3 +258,60 @@ def test_diff_compiles_table_rows_on_their_own(tmp_path: Path, capsys: pytest.Ca
     out = capsys.readouterr().out
     assert "r: invalid" in out
     assert "row 1's condition" in out
+
+
+def test_table_errors_are_the_usual_error_classes() -> None:
+    from celspresso import CelEvaluationError, CelTypeError, TableRowError
+
+    with pytest.raises(CelTypeError) as info:
+        X.decision_table([("x >", "1")]).expr
+    err = info.value
+    assert isinstance(err, TableRowError)
+    assert (err.row, err.part, err.source) == ("row 1", "when", "x >")
+    assert err.diagnostics
+    with pytest.raises(TableRowError) as info:
+        X.decision_table([("x > 0", "1")], default="zz").expr
+    assert (info.value.row, info.value.part) == (None, "default")
+    with pytest.raises(CelEvaluationError):
+        X.decision_table([("x > 0", "1")]).evaluate({"x": -1})
+    with pytest.raises(LookupError):
+        X.decision_table([("x > 0", "1")]).evaluate({"x": -1})
+
+
+def test_problems_carry_their_row() -> None:
+    t = X.decision_table([("x > 0", "10 / x"), ("x > 5", "1"), ("x <= 0", "10 / x")])
+    r = t.check(Spec(returns=int))
+    rows = {(p.kind, p.row) for p in r.problems}
+    assert ("shadowed", "row 2") in rows
+    assert ("may_error", "row 3") in rows
+    dead = X.decision_table([("true", "1")], default="0").check(Spec(returns=int))
+    assert [(p.kind, p.row) for p in dead.problems] == [("shadowed", "the default")]
+
+
+def test_a_table_is_immutable_and_its_options_are_keywords() -> None:
+    import dataclasses
+
+    t = X.decision_table([("x > 0", "1")], default="0")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        t.rows = ()  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        X.decision_table([("x > 0", "1")], "0")  # type: ignore[misc]
+    assert repr(t) == "DecisionTable(1 row, default)"
+
+
+def test_rule_entry_points_take_tables() -> None:
+    t = X.decision_table([("x > 0", "x"), ("x <= 0", "0")])
+    spec = Spec(ensures={"non-negative": "result >= 0"})
+    assert X.check_rule(t, spec).ok
+    assert spec.check(t).ok
+    bad = Spec(ensures={"positive": "result > 0"})
+    r = X.check_rule(t, bad)
+    assert [(p.kind, p.row) for p in r.problems] == [("violates", "row 2")]
+    with pytest.raises(ValueError, match="different Env"):
+        Env(x=int).check_rule(t, spec)
+
+
+def test_a_value_table_checks_its_structure_without_a_spec() -> None:
+    assert X.decision_table([("x > 0", "x"), ("x <= 0", "0")]).check().ok
+    r = X.decision_table([("x > 0", "x"), ("x > 5", "1"), ("x <= 0", "10 / x")]).check()
+    assert sorted((p.kind, p.row) for p in r.problems) == [("may_error", "row 3"), ("shadowed", "row 2")]

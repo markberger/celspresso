@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._env import Expr, Predicate
 from ._spec import Spec
+from ._table import DecisionTable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -16,15 +17,27 @@ __all__ = ["RuleSet"]
 
 
 class RuleSet:
-    """A named collection of expressions from one Env, checked as a group."""
+    """A named collection of rules (compiled expressions or decision tables) from one
+    Env, checked as a group. `rules` maps each name to its expression (a table's is
+    `table.expr`); `tables` holds the ones given as tables."""
 
-    def __init__(self, rules: Mapping[str, Expr[Any]], *, assumptions: Iterable[str | Predicate] = ()):
+    def __init__(
+        self,
+        rules: Mapping[str, Expr[Any] | DecisionTable],
+        *,
+        assumptions: Iterable[str | Predicate] = (),
+    ):
         if not rules:
             raise ValueError("a RuleSet needs at least one rule")
         envs = {r.env._fingerprint for r in rules.values()}
         if len(envs) != 1:
             raise ValueError("all rules in a RuleSet must come from the same Env")
-        self.rules: dict[str, Expr[Any]] = dict(rules)
+        self.tables: dict[str, DecisionTable] = {
+            n: r for n, r in rules.items() if isinstance(r, DecisionTable)
+        }
+        self.rules: dict[str, Expr[Any]] = {
+            n: r.expr if isinstance(r, DecisionTable) else r for n, r in rules.items()
+        }
         self.assumptions = tuple(a if isinstance(a, str) else a.source for a in assumptions)
 
     def __getitem__(self, name: str) -> Expr[Any]:
@@ -37,7 +50,7 @@ class RuleSet:
         return len(self.rules)
 
     def evaluate(self, data: Mapping[str, Any]) -> dict[str, Any]:
-        return {n: r.evaluate(data) for n, r in self.rules.items()}
+        return {n: (self.tables.get(n) or r).evaluate(data) for n, r in self.rules.items()}
 
     def unreachable(self, *, timeout: float | None = None) -> dict[str, Verdict]:
         """Predicates that can never be true (REFUTED) or could not be decided (UNKNOWN)."""
@@ -59,21 +72,21 @@ class RuleSet:
                 out[n] = v
         return out
 
-    def verify_all(
+    def check_all(
         self,
         spec: Spec | Mapping[str, str | Predicate] | Iterable[str | Predicate] = (),
         *,
         timeout: float | None = None,
     ) -> dict[str, RuleCheck]:
-        """`Env.check_rule` on every predicate, against a `Spec` (or just invariants), under
-        the set's assumptions too. `all(c.ok for c in rs.verify_all(spec).values())` means
-        the whole set is proved to meet it."""
+        """`Env.check_rule` on every rule (a table with `DecisionTable.check`), against a
+        `Spec` (or just invariants), under the set's assumptions too. Every rule gets a
+        result, so `all(c.ok for c in rs.check_all(spec).values())` means the whole set is
+        proved to meet it; a rule the spec doesn't fit (a value rule checked against
+        invariants) comes back invalid."""
         spec = (spec if isinstance(spec, Spec) else Spec(spec)).assuming(*self.assumptions)
-        out = {}
-        for n, r in self.rules.items():
-            if isinstance(r, Predicate):
-                out[n] = r.env.check_rule(r, spec, timeout=timeout)
-        return out
+        return {
+            n: r.env.check_rule(self.tables.get(n) or r, spec, timeout=timeout) for n, r in self.rules.items()
+        }
 
     def check_pairwise(
         self, check: Callable[[Predicate, Predicate], Verdict], *, symmetric: bool = True

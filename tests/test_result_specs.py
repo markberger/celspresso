@@ -63,8 +63,8 @@ def test_a_broken_guarantee_names_it_with_the_input_and_the_result() -> None:
     r = env.check_rule(bad, DECISION_SPEC)
     assert kinds(r) == ["violates", "violates"]
     over, deny = r.problems
-    assert over.invariant == "no over-refund"
-    assert deny.invariant == "deny pays nothing"
+    assert over.condition == "no over-refund"
+    assert deny.condition == "deny pays nothing"
     assert "the result is Decision(action='deny', amount=1)" in deny.message
     assert deny.verdict is not None
     w = deny.verdict.counterexample
@@ -113,7 +113,7 @@ def test_wrong_result_types_are_invalid() -> None:
     # without returns, a condition that doesn't fit the result's type says so
     r = env.check_rule("o.total / 2", Spec(ensures={"capped": "result.amount <= o.total"}))
     assert kinds(r) == ["invalid"]
-    assert r.problems[0].invariant == "capped"
+    assert r.problems[0].condition == "capped"
     assert "doesn't apply to this rule's result (int)" in str(r)
 
 
@@ -124,7 +124,7 @@ def test_value_rules_need_a_spec_about_values() -> None:
     assert "not true or false" in str(r)
     r = env.check_rule("o.total + 1", {"positive": "o.total > 0"})
     assert kinds(r) == ["invalid"]
-    assert "invariants and require apply only" in str(r)
+    assert "invariants and must_allow apply only" in str(r)
     assert env.check_rule("o.total + 1", Spec(returns=int)).ok
     # and returns=bool keeps a predicate gate strict
     assert kinds(env.check_rule("o.total", Spec(returns=bool))) == ["invalid"]
@@ -163,7 +163,7 @@ def test_result_is_reserved_when_ensures_are_given() -> None:
     assert "named 'result'" in str(r)
     # a value rule's result is checked against its type too, so the name is taken there
     assert kinds(clash.check_rule("result / 2", Spec(returns=int))) == ["invalid"]
-    assert clash.check_rule("result > 2", Spec(require={"big": "result > 5"})).ok
+    assert clash.check_rule("result > 2", Spec(must_allow={"big": "result > 5"})).ok
 
 
 def test_structs_accepts_classes() -> None:

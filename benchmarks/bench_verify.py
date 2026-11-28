@@ -45,7 +45,7 @@ class Patient(BaseModel):
     address: Address
 
 
-ENV = Env(p=Patient, today=dt.date).table("covered", {"99213", "99214", "J3490", "A0428"})
+ENV = Env(p=Patient, today=dt.date).lookup("covered", {"99213", "99214", "J3490", "A0428"})
 
 
 def lst(n: int) -> Env:

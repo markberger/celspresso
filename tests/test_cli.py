@@ -68,7 +68,7 @@ gone = "order.cents == 0"
 [invariants]
 capped = "order.cents <= 50000"
 
-[require]
+[must_allow]
 small = "order.status == 'damaged' && order.days <= 7 && order.cents <= 1000"
 """
 
@@ -84,7 +84,7 @@ fresh = "order.days <= 2 && order.cents <= 100 / (order.days - 1)"
 [invariants]
 capped = "order.cents <= 50000"
 
-[require]
+[must_allow]
 small = "order.status == 'damaged' && order.days <= 7 && order.cents <= 1000"
 """
 
@@ -271,7 +271,7 @@ def test_diff_against_a_git_revision(project: tuple[Path, str], capsys: pytest.C
         "fresh: added",
         "invariant capped: added",
         "  + order.cents <= 50000",
-        "require small: added",
+        "must_allow small: added",
         "  + order.status == 'damaged' && order.days <= 7 && order.cents <= 1000",
         "assumption: added",
         "  + order.days <= 300",
@@ -308,8 +308,8 @@ def test_diff_against_a_git_revision(project: tuple[Path, str], capsys: pytest.C
         ),
         (
             "r.toml",
-            'vars = { x = "int" }\nrules = { a = "x > 1" }\n[require]\nq = "x"',
-            "[require] q doesn't",
+            'vars = { x = "int" }\nrules = { a = "x > 1" }\n[must_allow]\nq = "x"',
+            "[must_allow] q doesn't",
         ),
         (
             "r.toml",
@@ -357,10 +357,10 @@ def test_unusable_new_file_in_diff(project: tuple[Path, str], capsys: pytest.Cap
     code, out, err = run(capsys, "diff", old, empty)
     assert (code, out) == (2, "")
     assert "empty.toml: no rules to check" in err
-    bad = write(d / "bad.toml", NEW + 'cap = "order.nope"\n', mod)  # the last table is [require]
+    bad = write(d / "bad.toml", NEW + 'cap = "order.nope"\n', mod)  # the last table is [must_allow]
     code, _, err = run(capsys, "diff", old, bad, "--no-check")
     assert code == 2
-    assert "bad.toml: [require] cap doesn't compile" in err
+    assert "bad.toml: [must_allow] cap doesn't compile" in err
 
 
 def test_internal_errors_are_not_rejections(
@@ -389,7 +389,7 @@ other = "order.status == 'delivered' && order.cents <= 20000"
 [invariants]
 capped = "order.cents <= 50000"
 
-[require]
+[must_allow]
 small = "order.status == 'lost' && order.cents <= 100"
 """
 
@@ -418,7 +418,7 @@ def test_diff_reports_edits_to_the_checks(project: tuple[Path, str], capsys: pyt
         "  + order.cents <= 10000",
         "invariant recent: added",
         "  + order.days <= 365",
-        "require small: removed",
+        "must_allow small: removed",
         "  - order.status == 'lost' && order.cents <= 100",
         "assumption: removed",
         "  - order.days <= 300",
@@ -436,7 +436,7 @@ def test_diff_reports_edits_to_the_checks(project: tuple[Path, str], capsys: pyt
     assert edits >= {
         ("invariants", "capped", "changed"),
         ("invariants", "recent", "added"),
-        ("require", "small", "removed"),
+        ("must_allow", "small", "removed"),
         ("assumptions", "order.days <= 300", "removed"),
         ("assumptions", "order.days <= 200", "added"),
     }
@@ -457,7 +457,7 @@ def test_diff_reports_edits_to_the_checks(project: tuple[Path, str], capsys: pyt
     assert lines == {
         "invariant_changed": 10,
         "invariant_added": 11,
-        "require_removed": 1,
+        "must_allow_removed": 1,
         "assumption_removed": 3,
         "assumption_added": 3,
     }
@@ -578,28 +578,34 @@ def test_lines_come_from_the_right_section(project: tuple[Path, str], capsys: py
 
 def test_line_of_in_each_format():
     env = Env(x=int)
-    toml = 'vars = { x = "int" }\nrules.a = "x > 1"\n[invariants]\na = "x < 9"\n[require]\n"a" = "x == 5"\n'
+    toml = (
+        'vars = { x = "int" }\nrules.a = "x > 1"\n[invariants]\na = "x < 9"\n[must_allow]\n"a" = "x == 5"\n'
+    )
     rf = RuleFile("r.toml", toml, env, {})
-    assert [rf.line_of("a", s) for s in ("rules", "invariants", "require")] == [2, 4, 6]
-    assert (rf.line_of("zz", "require"), rf.line_of("zz", "rules"), rf.line_of("x", "assumptions")) == (
+    assert [rf.line_of("a", s) for s in ("rules", "invariants", "must_allow")] == [2, 4, 6]
+    assert (rf.line_of("zz", "must_allow"), rf.line_of("zz", "rules"), rf.line_of("x", "assumptions")) == (
         5,
         1,
         1,
     )
     yaml = (
         "vars:\n  x: int\nrules:\n  a: x > 1\n  # note\n  b: x > 2\n"
-        "invariants: {a: x < 9}\nrequire:\n  a: x\n"
+        "invariants: {a: x < 9}\nmust_allow:\n  a: x\n"
     )
     rf = RuleFile("r.yaml", yaml, env, {})
     assert [rf.line_of(n, s) for n, s in [("a", "rules"), ("b", "rules"), ("a", "invariants")]] == [4, 6, 7]
-    assert [rf.line_of(n, s) for n, s in [("a", "require"), ("zz", "require"), ("zz", "rules")]] == [9, 8, 3]
+    assert [rf.line_of(n, s) for n, s in [("a", "must_allow"), ("zz", "must_allow"), ("zz", "rules")]] == [
+        9,
+        8,
+        3,
+    ]
     js = (
         '{"vars": {"x": "int"},\n "rules": {\n  "a": "x > 1 \\" a: {",\n  "b": "x"},\n'
         ' "invariants": {"a": "x"}\n}'
     )
     rf = RuleFile("r.json", js, env, {})
     assert [rf.line_of(n, s) for n, s in [("a", "rules"), ("b", "rules"), ("a", "invariants")]] == [3, 4, 5]
-    assert (rf.line_of("a", "require"), rf.line_of("zz", "rules")) == (1, 2)
+    assert (rf.line_of("a", "must_allow"), rf.line_of("zz", "rules")) == (1, 2)
 
 
 def test_check_rules_that_compute_a_value(project: tuple[Path, str], capsys: pytest.CaptureFixture[str]):
