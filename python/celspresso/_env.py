@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
+import enum
+import fractions
 import inspect
 import itertools
 import math
@@ -16,6 +19,7 @@ from ._types import (
     TypeSpec,
     cel_literal,
     contains_fixed,
+    core_view,
     from_cel,
     lower,
     type_name,
@@ -25,6 +29,9 @@ from ._verdict import Bounds, Difference, Extreme, Stats, Status, Verdict, Witne
 from .schema import Struct, TypeRef, _contains_fixed
 
 if typing.TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from ._table import DecisionTable, Row
     from .adapters import TypeAdapter
 
 __all__ = ["Env", "Explanation", "Expr", "Predicate", "Problem", "RuleCheck", "function"]
@@ -196,7 +203,7 @@ class Env:
         *,
         timeout: float = 5.0,
         limits: Limits | None = None,
-        structs: Iterable[Struct] = (),
+        structs: Iterable[Struct | type] = (),
         adapters: Iterable[TypeAdapter] = (),
         **more_variables: Any,
     ) -> None:
@@ -226,7 +233,7 @@ class Env:
         *,
         timeout: float = 5.0,
         limits: Limits | None = None,
-        structs: Iterable[Struct] = (),
+        structs: Iterable[Struct | type] = (),
         adapters: Iterable[TypeAdapter] = (),
     ) -> Env:
         """An Env whose variables are the fields of a Pydantic model or dataclass, with
@@ -267,10 +274,40 @@ class Env:
         return e
 
     def _build(self) -> None:
-        structs = [
-            (n, [(f, *lower(s, c)) for f, s, c in fields]) for n, fields in self._builder.structs.items()
-        ]
-        variables = [(n, *lower(spec, cons)) for n, (spec, cons) in self._vars.items()]
+        def core(spec: TypeSpec, cons: dict[str, Any] | None) -> tuple[TypeSpec, dict[str, Any] | None]:
+            low, c = lower(spec, cons)
+            return low, core_view(c)
+
+        # fields whose constraints can't be assumed of an instance: ones code on the class
+        # may change after Pydantic checks them, and defaults Pydantic never checks
+        loose: dict[str, frozenset[str] | object] = {}
+        for n in self._builder.structs:
+            owner = self._builder.owners.get(n)
+            if owner is not None:
+                rewritten = _rewritten_fields(owner[0])
+                loose[n] = rewritten if rewritten is _ALL else rewritten | _unchecked_defaults(owner[0])
+        # ...nor of any struct such a field (or a value a validator function returns) holds:
+        # the code can replace or change it. By struct name, so wherever the struct appears
+        tainted: set[str] = set()
+        for n, fields in self._builder.structs.items():
+            fl = loose.get(n, frozenset())
+            for f, spec, c in fields:
+                if fl is _ALL or f in fl or (c and "opaque" in c):  # type: ignore[operator]
+                    tainted |= _structs_in(spec)
+        tainted |= {t for spec, c in self._vars.values() if c and "opaque" in c for t in _structs_in(spec)}
+        todo = list(tainted)
+        while todo:
+            for _, spec, _ in self._builder.structs.get(todo.pop(), []):
+                new = _structs_in(spec) - tainted
+                tainted |= new
+                todo += new
+
+        def struct_fields(name: str, fields: list[Any]) -> list[Any]:
+            fl = _ALL if name in tainted else loose.get(name, frozenset())
+            return [(f, *core(s, None if fl is _ALL or f in fl else c)) for f, s, c in fields]  # type: ignore[operator]
+
+        structs = [(n, struct_fields(n, fields)) for n, fields in self._builder.structs.items()]
+        variables = [(n, *core(spec, cons)) for n, (spec, cons) in self._vars.items()]
         fns = [
             (
                 f.name,
@@ -320,7 +357,7 @@ class Env:
         *,
         functions: Iterable[Callable[..., Any]] = (),
         timeout: float | None = None,
-        structs: Iterable[Struct] = (),
+        structs: Iterable[Struct | type] = (),
         adapters: Iterable[TypeAdapter] = (),
         **more_variables: Any,
     ) -> Env:
@@ -405,8 +442,9 @@ class Env:
         e._build()
         return e
 
-    def table(self, name: str, data: Iterable[Any] | Mapping[Any, Any]) -> Env:
-        """Return a new Env with a constant lookup table (a set/list or a mapping)."""
+    def lookup(self, name: str, data: Iterable[Any] | Mapping[Any, Any]) -> Env:
+        """Return a new Env with a constant named `name`: a lookup list (from a set or list,
+        sorted) or map, e.g. `env.lookup("vip", {"acme", "globex"})` for `x in vip`."""
         if isinstance(data, Mapping):
             return self.define(name, cel_literal(dict(data)))
         return self.define(name, cel_literal(sorted(set(data), key=repr)))
@@ -437,15 +475,19 @@ class Env:
     def expr(self, source: str, type: Any = None) -> Expr[Any]:
         """Compile an expression, optionally asserting its result type."""
         e = self.compile(source)
-        if type is not None:
-            want, _ = self._builder.copy().convert(type, "expected type")
-            got = e._prog.output_type
-            if got != "dyn" and got != lower(want, None)[0]:
-                _type_mismatch(source, e, type_name(want))
-            if want == "bool" and not isinstance(e, Predicate):
-                e = Predicate(self, e._prog)
-            elif _contains_fixed(want):
-                e = Expr(self, e._prog, want)
+        return e if type is None else self._typed(e, type)
+
+    def _typed(self, e: Expr[Any], type: Any) -> Expr[Any]:
+        """`e`, checked to give `type` (CelTypeError if not), and carrying it when it says
+        more than CEL's type (a fixed-point Decimal is an int in CEL)."""
+        want, _ = self._builder.copy().convert(type, "expected type")
+        got = e._prog.output_type
+        if got != "dyn" and got != lower(want, None)[0]:
+            _type_mismatch(e.source, e, type_name(want))
+        if want == "bool" and not isinstance(e, Predicate):
+            return Predicate(self, e._prog)
+        if _contains_fixed(want):
+            return Expr(self, e._prog, want)
         return e
 
     # -- introspection ----------------------------------------------------
@@ -637,9 +679,25 @@ class Env:
             return False
         return True
 
+    def decision_table(
+        self,
+        rows: Sequence[Row | tuple[str, str]] | Mapping[str, tuple[str, str]],
+        *,
+        default: str | None = None,
+        unique: bool = False,
+    ) -> DecisionTable:
+        """A first-match decision table: `rows` of `(when, then)` (or `Row`s, or a mapping
+        of row names to pairs), tried in order; the first row whose `when` holds gives
+        the result, else `default`. `table.check(spec)` proves every input is decided,
+        no row is dead, and (with `unique`) no two rows overlap, then checks the whole
+        table against `spec` like `check_rule`."""
+        from ._table import DecisionTable
+
+        return DecisionTable(self, rows, default=default, unique=unique)
+
     def check_rule(
         self,
-        rule: str | Predicate,
+        rule: str | Expr[Any] | DecisionTable,
         spec: Spec | Mapping[str, str | Predicate] | Iterable[str | Predicate] = (),
         *,
         timeout: float | None = None,
@@ -647,73 +705,239 @@ class Env:
         """Vet a rule you didn't write (from a customer, an admin UI or an LLM) before accepting it.
 
         `spec` is a `Spec`, or just the invariants (a mapping or list of conditions).
-        Checks, in order: it compiles to a predicate; nothing in it is a likely mistake
-        (see `Expr.warnings`); it gives the expected answer on every labelled example;
-        it can fire at all; it can't fail at runtime; it implies every invariant (what it
-        must never allow); and every `require` case implies it (what it must allow).
-        Invariants keep a rule safe, `require` and `examples` keep it useful: without them
-        a rule that allows almost nothing passes. A check that comes back UNKNOWN is a
-        problem too, so `.ok` means *proved*.
+        Checks, in order: it compiles (to the spec's `returns` type, if it names one);
+        nothing in it is a likely mistake (see `Expr.warnings`); it gives the expected
+        result on every example; a true/false rule can fire at all; it can't fail at
+        runtime; it implies every invariant (what it must never allow); every `must_allow`
+        case implies it (what it must allow); and its result meets every `ensures`
+        condition. Invariants and `ensures` keep a rule safe, `must_allow` and `examples`
+        keep it useful: without them a rule that allows almost nothing passes. A check
+        that comes back UNKNOWN is a problem too, so `.ok` means *proved*.
+
+        A rule may compute any value, not just true or false: an amount, a label, or a
+        struct such as `Decision{action: 'refund', amount: ...}` (declare its class with
+        `Env(structs=[Decision])`). Invariants and `must_allow` apply only to true/false
+        rules; say what any other result must satisfy with `ensures`.
         """
         if not isinstance(spec, Spec):
             spec = Spec(spec)
-        # this env's own assumptions apply even to a Predicate compiled in a sibling Env
+        from ._table import DecisionTable
+
+        if isinstance(rule, DecisionTable):
+            if rule.env._fingerprint != self._fingerprint:
+                raise ValueError("check_rule was given a table built in a different Env")
+            return rule.check(spec.assuming(*self._assumptions), timeout=timeout)
+        return self._vet(rule, spec, timeout=timeout)
+
+    def _vet(
+        self, rule: str | Expr[Any], spec: Spec, *, timeout: float | None, values_ok: bool = False
+    ) -> RuleCheck:
+        """`check_rule` on a rule. With `values_ok`, a value rule is checked even when the
+        spec says nothing about values (a decision table: its own checks come first)."""
+        # this env's own assumptions apply even to a rule compiled in a sibling Env
         assuming = (*self._assumptions, *spec.assumptions)
         src = rule if isinstance(rule, str) else rule.source
-        if isinstance(rule, Predicate) and rule._env._fingerprint != self._fingerprint:
-            raise ValueError("check_rule was given a Predicate from a different Env")
+        if isinstance(rule, Expr) and rule._env._fingerprint != self._fingerprint:
+            raise ValueError("check_rule was given a rule compiled in a different Env")
         try:
-            pred = self.predicate(rule) if isinstance(rule, str) else rule
+            expr = self.compile(rule) if isinstance(rule, str) else rule
+            if spec.returns is not None:
+                expr = self._typed(expr, spec.returns)
         except CelError as e:
             return RuleCheck(src, None, (Problem("invalid", str(e)),))
-        problems: list[Problem] = [Problem("suspicious", w.rendered) for w in pred.warnings]
+        if spec.returns is not None and expr._prog.output_type == "dyn":
+            # a dyn value (e.g. an optional) passes any type check, so returns can't hold
+            want = type_name(self._builder.copy().convert(spec.returns, "returns")[0])
+            msg = (
+                f"the rule gives {expr.output_type}, which has no definite type, so it "
+                f"can't be shown to be a {want}; "
+                "build the value directly instead of through optional or dyn"
+            )
+            return RuleCheck(src, expr, (Problem("invalid", msg),))
+        if (spec.ensures or not isinstance(expr, Predicate)) and self._result_taken():
+            msg = (
+                "this Env has a variable or definition named 'result', which is the name "
+                "ensures and result checks give the rule's value; rename it"
+            )
+            return RuleCheck(src, expr, (Problem("invalid", msg),))
+        if not isinstance(expr, Predicate):
+            # a rule that computes a value is accepted only by a spec that speaks of values,
+            # so a gate written for true/false rules never passes one by accident
+            if spec.invariants or spec.must_allow:
+                msg = (
+                    f"the rule gives {expr.output_type}, not true or false: invariants and must_allow "
+                    "apply only to true/false rules (say what its result must satisfy with ensures)"
+                )
+                return RuleCheck(src, expr, (Problem("invalid", msg),))
+            if not spec.ensures and spec.returns is None and not values_ok:
+                msg = (
+                    f"the rule gives {expr.output_type}, not true or false; to check a rule that "
+                    "computes a value, give the spec its type (returns) or conditions on it (ensures)"
+                )
+                return RuleCheck(src, expr, (Problem("invalid", msg),))
+        problems: list[Problem] = [Problem("suspicious", w.rendered) for w in expr.warnings]
         for i, (data, expected) in enumerate(spec.examples):
             try:
-                got: Any = pred.evaluate(data)
+                raw = expr._evaluate_raw(data)
             except CelEvaluationError as e:
-                why = f"example {i} should give {expected}, but evaluation fails: {e}"
+                why = f"example {i} should give {expected!r}, but evaluation fails: {e}"
                 problems.append(Problem("wrong_example", why))
                 continue
-            if got is not expected:
-                why = f"example {i} should give {expected}, but the rule gives {got}"
+            try:
+                got: Any = expr._to_python(raw)
+            except Exception as e:  # noqa: BLE001 - e.g. a value its class's validation rejects
+                why = f"example {i} should give {expected!r}, but its result can't be built: {e}"
+                problems.append(Problem("wrong_example", why))
+                continue
+            if not _same_result(got, expected):
+                why = f"example {i} should give {expected!r}, but the rule gives {got!r}"
                 problems.append(Problem("wrong_example", why))
 
-        def undecided(what: str, v: Verdict, invariant: str | None = None) -> None:
-            problems.append(Problem("unverified", f"could not verify {what}: {v.reason}", invariant, v))
+        def undecided(what: str, v: Verdict, condition: str | None = None) -> None:
+            problems.append(Problem("unverified", f"could not verify {what}: {v.reason}", condition, v))
 
-        v = pred.satisfiable(assuming=assuming, timeout=timeout)
+        if isinstance(expr, Predicate):
+            v = expr.satisfiable(assuming=assuming, timeout=timeout)
+            if v.refuted:
+                # never true: often because it fails instead (division by zero, overflow, ...)
+                err = expr.never_errors(assuming=assuming, timeout=timeout)
+                if err.refuted:
+                    msg = f"the rule is never true for any valid input: evaluation {_failure(expr, err)}"
+                    problems.append(Problem("never_fires", msg, None, err))
+                else:
+                    problems.append(
+                        Problem("never_fires", "the rule can never be true for any valid input", None, v)
+                    )
+                return RuleCheck(src, expr, tuple(problems))
+            if v.unknown:
+                undecided("that the rule can fire", v)
+        v = expr.never_errors(assuming=assuming, timeout=timeout)
         if v.refuted:
-            # never true: often because it fails instead (division by zero, overflow, ...)
-            err = pred.never_errors(assuming=assuming, timeout=timeout)
-            if err.refuted:
-                msg = f"the rule is never true for any valid input: evaluation {_failure(pred, err)}"
-                problems.append(Problem("never_fires", msg, None, err))
-            else:
-                problems.append(
-                    Problem("never_fires", "the rule can never be true for any valid input", None, v)
-                )
-            return RuleCheck(src, pred, tuple(problems))
-        if v.unknown:
-            undecided("that the rule can fire", v)
-        v = pred.never_errors(assuming=assuming, timeout=timeout)
-        if v.refuted:
-            problems.append(Problem("may_error", f"evaluation {_failure(pred, v)}", None, v))
+            problems.append(Problem("may_error", f"evaluation {_failure(expr, v)}", None, v))
         elif v.unknown:
             undecided("that the rule never errors", v)
-        for name, inv in spec.invariants.items():
-            v = pred.implies(inv, assuming=assuming, timeout=timeout)
-            if v.refuted:
-                problems.append(Problem("violates", f"violates '{name}' when {v.counterexample}", name, v))
+        if isinstance(expr, Predicate):
+            for name, inv in spec.invariants.items():
+                v = expr.implies(inv, assuming=assuming, timeout=timeout)
+                if v.refuted:
+                    problems.append(
+                        Problem("violates", f"violates '{name}' when {v.counterexample}", name, v)
+                    )
+                elif v.unknown:
+                    undecided(f"'{name}'", v, name)
+            for name, req in spec.must_allow.items():
+                v = self._as_predicate(req).implies(expr, assuming=assuming, timeout=timeout)
+                if v.refuted:
+                    msg = f"too narrow: doesn't allow '{name}', e.g. when {v.counterexample}"
+                    problems.append(Problem("too_narrow", msg, name, v))
+                elif v.unknown:
+                    undecided(f"that it allows '{name}'", v, name)
+        if spec.ensures:
+            problems += self._check_ensures(expr, spec.ensures, assuming, timeout)
+        if not isinstance(expr, Predicate) or spec.returns is not None:
+            # a true/false rule too: `returns` may narrow bool (Literal[True], a validator)
+            problems += self._check_fits(expr, spec, assuming, timeout)
+        return RuleCheck(src, expr, tuple(problems))
+
+    def _check_ensures(
+        self,
+        expr: Expr[Any],
+        ensures: Mapping[str, str | Predicate],
+        assuming: Iterable[str | Predicate],
+        timeout: float | None,
+    ) -> list[Problem]:
+        """Each `ensures` condition, over the inputs and `result` (the rule's value), holds
+        on every valid input on which the rule doesn't fail."""
+        problems: list[Problem] = []
+        conds = {n: c if isinstance(c, str) else c.source for n, c in ensures.items()}
+        for name, v in self._results_meet(expr, conds, assuming, timeout).items():
+            if isinstance(v, CelError):
+                msg = f"ensures '{name}' doesn't apply to this rule's result ({expr.output_type}): {v}"
+                problems.append(Problem("invalid", msg, name))
+            elif v.refuted:
+                msg = f"violates ensures '{name}' {_when(v)}{_result_note(expr, v)}"
+                problems.append(Problem("violates", msg, name, v))
             elif v.unknown:
-                undecided(f"'{name}'", v, name)
-        for name, req in spec.require.items():
-            v = self._as_predicate(req).implies(pred, assuming=assuming, timeout=timeout)
-            if v.refuted:
-                msg = f"too narrow: doesn't allow '{name}', e.g. when {v.counterexample}"
-                problems.append(Problem("too_narrow", msg, name, v))
+                problems.append(
+                    Problem("unverified", f"could not verify ensures '{name}': {v.reason}", name, v)
+                )
+        return problems
+
+    def _check_fits(
+        self, expr: Expr[Any], spec: Spec, assuming: Iterable[str | Predicate], timeout: float | None
+    ) -> list[Problem]:
+        """The rule's value meets the constraints of its declared type (and of the structs
+        it builds), so it can become a Python value: the verifier assumes them of inputs,
+        not of values a rule builds."""
+        if spec.returns is not None:
+            want, cons = self._builder.copy().convert(spec.returns, "returns")
+        else:
+            want, cons = expr._result_spec, None
+        try:
+            fits = _fits("result", "the result", want, cons, self._builder)
+        except _Unchecked as e:
+            msg = f"could not verify that the result is a valid {type_name(want)}: {e}"
+            return [Problem("unverified", msg)]
+        if not fits:
+            return []
+        conds = dict(fits)
+        problems: list[Problem] = []
+        for what, v in self._results_meet(expr, conds, assuming, timeout).items():
+            if isinstance(v, CelError):
+                # e.g. a list field of a struct inside a list the rule built: its size isn't
+                # known statically
+                why = str(v)
+                if "max_length" in why or "can't bound" in why:
+                    why = "the verifier can't bound the size of that value where the rule builds it"
+                problems.append(Problem("unverified", f"could not verify that {what}: {why}"))
+            elif v.refuted:
+                msg = f"gives a result that isn't a valid {type_name(want)} {_when(v)}: {what} must hold"
+                problems.append(Problem("violates", msg, None, v))
             elif v.unknown:
-                undecided(f"that it allows '{name}'", v, name)
-        return RuleCheck(src, pred, tuple(problems))
+                problems.append(Problem("unverified", f"could not verify that {what}: {v.reason}", None, v))
+        return problems
+
+    def _results_meet(
+        self,
+        expr: Expr[Any],
+        conds: Mapping[str, str],
+        assuming: Iterable[str | Predicate],
+        timeout: float | None,
+    ) -> dict[str, Verdict | CelError]:
+        """For each named condition over `result` (the rule's value) and the inputs: the
+        verdict that it holds wherever the rule has a value, or the condition's compile
+        error."""
+        assert not self._result_taken()  # check_rule reports this as a problem
+        # `result`, typed as the rule's value, to compile the conditions with clear errors
+        with_result = self._clone()
+        with_result._vars["result"] = (expr._result_spec, None)
+        with_result._build()
+
+        # the rule's value bound to `result` (cel.bind computes it up front, so with `true`
+        # this is false exactly where the rule fails); newlines end any `//` comment
+        def bound(cond: str) -> Predicate:
+            return self.predicate(f"cel.bind(result, (\n{expr.source}\n), (\n{cond}\n))")
+
+        has_value = bound("true")
+        out: dict[str, Verdict | CelError] = {}
+        for name, cond in conds.items():
+            try:
+                holds = bound(cond)
+            except CelError as e:
+                # report the condition's own error (its spans are in its own text), unless
+                # only the bound form fails
+                err: CelError = e
+                try:
+                    with_result.predicate(cond)
+                except CelError as own:
+                    err = own
+                out[name] = err
+                continue
+            out[name] = has_value.implies(holds, assuming=assuming, timeout=timeout)
+        return out
+
+    def _result_taken(self) -> bool:
+        return "result" in self._vars or any(n == "result" for n, _, _ in self._defs)
 
     def _as_predicate(self, p: str | Predicate) -> Predicate:
         return self.predicate(p) if isinstance(p, str) else p
@@ -728,6 +952,9 @@ ProblemKind = Literal[
     "violates",
     "too_narrow",
     "unverified",
+    "no_match",
+    "shadowed",
+    "overlap",
 ]
 
 
@@ -741,7 +968,7 @@ def _reader_key(reader: Callable[[Any], Any]) -> tuple[int, ...]:
     return (id(code), *(id(c.cell_contents) for c in cells))
 
 
-def _failure(pred: Predicate, v: Verdict) -> str:
+def _failure(pred: Expr[Any], v: Verdict) -> str:
     """'fails (division by zero) when x = 0': the witness, and the error it really raises."""
     cause = ""
     if v.witness is not None:
@@ -752,6 +979,388 @@ def _failure(pred: Predicate, v: Verdict) -> str:
         except Exception:  # noqa: BLE001 - the cause is a nicety; the witness is the evidence
             cause = ""
     return f"fails{cause} when {v.witness}"
+
+
+def _when(v: Verdict) -> str:
+    """'when <counterexample>', or 'on every input' for a rule that reads no input."""
+    cex = str(v.counterexample or "")
+    return f"when {cex}" if cex else "on every input"
+
+
+def _result_note(expr: Expr[Any], v: Verdict) -> str:
+    """': the result is X' for a counterexample, when the rule can be replayed on it."""
+    if v.witness is None:
+        return ""
+    try:
+        return f": the result is {expr.evaluate(v.witness)!r}"
+    except Exception:  # noqa: BLE001 - the value is a nicety; the witness is the evidence
+        return ""
+
+
+def _same_result(got: Any, expected: Any) -> bool:
+    """Whether a rule's value is the expected one, at every level: types must match where
+    Python would blur them (True is not 1, 1.0 is not 1, a list is not a set), a set
+    matches its items in any order, and a struct matches an instance or a mapping of its
+    fields."""
+    got, expected = _plain(got), _plain(expected)
+    if isinstance(got, (set, frozenset)):
+        # a set result matches its items, written as a set or a list, in any order
+        if not isinstance(expected, (set, frozenset, list, tuple)):
+            return False
+        return _same_items(list(got), list(expected))
+    if isinstance(expected, (set, frozenset)):
+        return False  # order matters in a list result
+    if isinstance(got, bool) or isinstance(expected, bool):
+        return isinstance(got, bool) and isinstance(expected, bool) and got == expected
+    if isinstance(got, float) or isinstance(expected, float):
+        return isinstance(got, float) and isinstance(expected, float) and got == expected
+    if isinstance(got, Mapping) and isinstance(expected, Mapping):
+        if len(got) != len(expected):
+            return False
+        # keys compared exactly too ({True: 1} is not {1: 1}), then their values
+        for k, v in got.items():
+            hit = next((ek for ek in expected if _same_result(k, ek)), _MISSING)
+            if hit is _MISSING or not _same_result(v, expected[hit]):
+                return False
+        return True
+    if isinstance(got, (list, tuple)) and isinstance(expected, (list, tuple)):
+        return len(got) == len(expected) and all(
+            _same_result(a, b) for a, b in zip(got, expected, strict=True)
+        )
+    return bool(got == expected)
+
+
+_MISSING = object()
+
+
+def _same_items(got: list[Any], expected: list[Any]) -> bool:
+    rest = list(expected)
+    for a in got:
+        hit = next((i for i, b in enumerate(rest) if _same_result(a, b)), None)
+        if hit is None:
+            return False
+        rest.pop(hit)
+    return not rest
+
+
+def _plain(value: Any) -> Any:
+    """A model or dataclass instance as a dict of its fields, one level down (anything
+    else as is): `_same_result` recurses into the fields."""
+    import dataclasses
+
+    if isinstance(value, type):
+        return value
+    if isinstance(value, enum.Enum):
+        return value.value
+    fields = getattr(type(value), "model_fields", None)
+    if isinstance(fields, Mapping):
+        return {k: getattr(value, k) for k in fields}
+    if dataclasses.is_dataclass(value):
+        return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+    return value
+
+
+def _unchecked_defaults(cls: Any) -> frozenset[str]:
+    """The fields of a Pydantic class whose default Pydantic doesn't validate and that
+    doesn't meet the field's own constraints (so an instance may break them)."""
+    fields = getattr(cls, "__pydantic_fields__", None)
+    config = getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {}
+    if not fields or config.get("validate_default"):
+        return frozenset()
+    from pydantic import TypeAdapter
+    from pydantic_core import PydanticUndefined
+
+    out = set()
+    for name, f in fields.items():
+        if f.validate_default or (f.default is PydanticUndefined and f.default_factory is None):
+            continue
+        try:
+            value = f.get_default(call_default_factory=True, validated_data={})
+            tp: Any = typing.Annotated[(f.annotation, *f.metadata)] if f.metadata else f.annotation
+            ok = TypeAdapter(tp).validate_python(value) == value
+        except Exception:  # noqa: BLE001 - a default we can't vouch for
+            ok = False
+        if not ok:
+            out.add(name)
+    return frozenset(out)
+
+
+def _plain_equality(cls: Any) -> bool:
+    """Whether instances are equal exactly when their fields are: the == Pydantic or
+    dataclasses generate, over every field."""
+    from pydantic import BaseModel
+
+    if isinstance(cls, type) and issubclass(cls, BaseModel):
+        return cls.__eq__ is BaseModel.__eq__
+    if dataclasses.is_dataclass(cls) and isinstance(cls, type):
+        eq = getattr(cls.__eq__, "__code__", None)
+        params = getattr(cls, "__dataclass_params__", None)
+        generated = eq is not None and eq.co_filename == "<string>"  # dataclasses exec's it
+        return bool(params and params.eq and generated and all(f.compare for f in dataclasses.fields(cls)))
+    return False
+
+
+def _holds_a_set(name: str, builder: SchemaBuilder, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether struct `name` has a set somewhere in it (Python compares sets unordered,
+    CEL the lists they come from in order)."""
+    if name in seen:
+        return True
+    for _, spec, cons in builder.structs.get(name, []):
+        if cons and cons.get("distinct"):
+            return True
+        if any(_holds_a_set(n, builder, seen | {name}) for n in _structs_in(spec)):
+            return True
+    return False
+
+
+def _structs_in(spec: TypeSpec) -> set[str]:
+    """The names of the structs a type spec mentions."""
+    if isinstance(spec, tuple):
+        if len(spec) == 2 and spec[0] == "struct" and isinstance(spec[1], str):
+            return {spec[1]}
+        return set().union(*(_structs_in(s) for s in spec)) if spec else set()
+    if isinstance(spec, list):
+        return set().union(*(_structs_in(s) for s in spec)) if spec else set()
+    return set()
+
+
+def _validated_by(cls: Any, *, decorated: bool = True) -> str | None:
+    """The validation code a class runs on construction, beyond its declared constraints
+    (leaving out its validator decorators when not `decorated`)."""
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    if decorators is not None:  # a Pydantic model or Pydantic dataclass
+        for kind in ("validators", "field_validators", "root_validators", "model_validators"):
+            if decorated and getattr(decorators, kind, None):
+                return kind.replace("_", " ")
+        config = getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {}
+        for key in (
+            "str_strip_whitespace",
+            "str_to_lower",
+            "str_to_upper",
+            "str_min_length",
+            "str_max_length",
+        ):
+            if config.get(key):
+                return f"config {key}={config[key]!r}"
+        if config.get("regex_engine") == "python-re":
+            return "config regex_engine='python-re'"
+        from pydantic import BaseModel
+        from pydantic._internal._model_construction import init_private_attributes
+
+        if isinstance(cls, type) and issubclass(cls, BaseModel):
+            if getattr(cls, "model_post_init", None) not in (
+                BaseModel.model_post_init,
+                init_private_attributes,
+            ):
+                return "a model_post_init"
+            if cls.__init__ is not BaseModel.__init__:
+                return "its own __init__"
+            for hook in ("__get_pydantic_core_schema__", "model_validate"):
+                # static lookup: a hook may be a classmethod, staticmethod or plain function
+                if any(hook in vars(base) for base in cls.__mro__ if base not in BaseModel.__mro__):
+                    return f"its own {hook}"
+    if dataclasses.is_dataclass(cls):
+        if any(not f.init for f in dataclasses.fields(cls)):
+            return "a field with init=False (decoding replaces it)"
+        fields = getattr(cls, "__dataclass_fields__", {}).values()
+        if any(f._field_type is dataclasses._FIELD_INITVAR for f in fields):  # type: ignore[attr-defined]
+            return "an InitVar (decoding can't supply it)"
+        if decorators is None and not _generated_init(cls):
+            return "its own __init__"
+    if callable(getattr(cls, "__post_init__", None)):
+        return "a __post_init__"
+    return None
+
+
+class _AllFields(frozenset[str]):
+    """Every field of a class."""
+
+
+_ALL = _AllFields()
+
+
+def _rewritten_fields(cls: Any) -> frozenset[str]:
+    """The fields of `cls` whose stored value code on the class may change after Pydantic
+    checks the field's constraints (`_ALL` for every field): an after/wrap/plain field
+    validator, an after/wrap model validator, or a hook that runs on construction. A
+    before-validator runs before the checks, so it is left out."""
+    if _validated_by(cls, decorated=False) is not None:
+        return _ALL
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    if decorators is None:
+        return frozenset()
+    if getattr(decorators, "validators", None) or getattr(decorators, "root_validators", None):
+        return _ALL
+    names: set[str] = set()
+    for d in getattr(decorators, "field_validators", {}).values():
+        if getattr(d.info, "mode", "after") == "before":
+            continue
+        fields = tuple(getattr(d.info, "fields", ()))
+        if "*" in fields:
+            return _ALL
+        names.update(fields)
+    for d in getattr(decorators, "model_validators", {}).values():
+        if getattr(d.info, "mode", "after") != "before":
+            return _ALL
+    return frozenset(names)
+
+
+def _generated_init(cls: type) -> bool:
+    """Whether a dataclass's `__init__` is the one `@dataclass` wrote (it is compiled from
+    a string), not one the class or a base defines."""
+    code = getattr(cls.__init__, "__code__", None)
+    return code is not None and code.co_filename == "<string>"
+
+
+class _Unchecked(Exception):
+    """A result type whose constraints can't all be written as CEL conditions."""
+
+
+def _fits(
+    x: str,
+    shown: str,
+    spec: TypeSpec,
+    cons: Mapping[str, Any] | None,
+    builder: SchemaBuilder,
+    seen: tuple[str, ...] = (),
+    depth: int = 0,
+) -> list[tuple[str, str]]:
+    """(what, CEL condition) for each declared constraint that a value `x` (shown to
+    people as `shown`) of `spec` must meet to become a Python value: the field
+    constraints of the structs in it, and `cons`. The verifier assumes them of inputs,
+    but a value a rule builds must be shown to meet them. Raises _Unchecked (with why)
+    for what has no such conditions: a recursive struct, a validator function, ..."""
+    spec, low = lower(spec, dict(cons) if cons else None)
+    c = dict(low or {})
+    out: list[tuple[str, str]] = []
+    if "unchecked" in c:
+        raise _Unchecked(f"{shown} has {c['unchecked']}, which celspresso can't check")
+    if c.get("distinct"):
+        if c.get("min_length", 0) > 1:
+            raise _Unchecked(f"{shown} is a set with min_length (duplicates collapse)")
+        # else the Python set would differ from the list the rule built (and was proved about)
+        elem = lower(spec, None)[0]
+        elem = elem[1] if isinstance(elem, tuple) and elem[0] == "list" else None
+        if isinstance(elem, tuple) and elem[0] == "struct":
+            owner = builder.owners.get(elem[1])
+            if owner is not None and getattr(owner[0], "__hash__", None) is None:
+                # instances that can't go in a Python set: only an empty one decodes
+                out.append((f"{shown} is empty ({elem[1]} isn't hashable)", f"size({x}) == 0"))
+                return out
+            # the set dedupes by the class's ==: distinct in CEL must mean unequal in Python
+            if owner is None or not _plain_equality(owner[0]) or _holds_a_set(elem[1], builder):
+                raise _Unchecked(f"{shown} is a set of {elem[1]}, whose == may differ from CEL's")
+        elif isinstance(elem, tuple) and elem[0] in ("list", "map"):
+            raise _Unchecked(f"{shown} is a set of collections, whose == may differ from CEL's")
+        a, b = f"_d{depth}", f"_e{depth}"
+        out.append(
+            (f"{shown} has no duplicates (it is a set)", f"{x}.all({a}, {x}.exists_one({b}, {b} == {a}))")
+        )
+    if "bool_is" in c:
+        out.append((f"{shown} is {cel_literal(c['bool_is'])}", f"{x} == {cel_literal(c['bool_is'])}"))
+
+    def sizes() -> None:
+        if "min_length" in c:
+            out.append((f"{shown} has size >= {c['min_length']}", f"size({x}) >= {c['min_length']}"))
+        if "max_length" in c:
+            out.append((f"{shown} has size <= {c['max_length']}", f"size({x}) <= {c['max_length']}"))
+
+    if isinstance(spec, str):
+        u = "u" if spec == "uint" else ""
+        if spec in ("int", "uint"):
+            lo, hi = (0, 2**64 - 1) if u else (-(2**63), 2**63 - 1)
+            for key in ("ge", "gt", "le", "lt"):
+                if key not in c:
+                    continue
+                # the least (ge, gt) or greatest (le, lt) integer allowed, exactly
+                b = c[key] if isinstance(c[key], int) else fractions.Fraction(c[key])
+                n = {
+                    "ge": math.ceil(b),
+                    "gt": math.floor(b) + 1,
+                    "le": math.floor(b),
+                    "lt": math.ceil(b) - 1,
+                }[key]
+                op = ">=" if key in ("ge", "gt") else "<="
+                if (op == ">=" and n <= lo) or (op == "<=" and n >= hi):
+                    continue  # every value of the type meets it
+                cond = "false" if not lo <= n <= hi else f"{x} {op} {n}{u}"
+                out.append((f"{shown} {op} {n}", cond))
+            if "multiple_of" in c:
+                m = c["multiple_of"]
+                if not isinstance(m, int):
+                    raise _Unchecked(f"{shown} has multiple_of={m!r}, which celspresso can't check")
+                out.append((f"{shown} is a multiple of {m}", f"{x} % {m}{u} == 0{u}"))
+        if "one_of" in c:
+            vals = ", ".join(f"{v}{u}" if isinstance(v, int) else cel_literal(v) for v in c["one_of"])
+            out.append((f"{shown} is one of {vals}", f"{x} in [{vals}]"))
+        sizes()
+        if "pattern" in c:
+            if not _ascii_safe(c["pattern"]):
+                raise _Unchecked(
+                    f"{shown} has pattern {c['pattern']!r}, where Pydantic reads \\d, \\w, \\s "
+                    "or \\b as Unicode and CEL as ASCII; spell out ASCII ranges such as [0-9]"
+                )
+            pat = cel_literal(c["pattern"])
+            out.append((f"{shown} matches {pat}", f"{x}.matches({pat})"))
+        return out
+    kind = spec[0]
+    if kind == "nullable":
+        inner = _fits(x, shown, spec[1], low, builder, seen, depth)
+        return [(w, f"{x} == null || ({cond})") for w, cond in inner]
+    if kind in ("list", "map"):
+        sizes()
+        v = f"_r{depth}"
+        if kind == "list":
+            item, item_shown, elem = v, f"each item of {shown}", spec[1]
+        else:
+            item, item_shown, elem = f"{x}[{v}]", f"each value of {shown}", spec[2]
+        for w, cond in _fits(item, item_shown, elem, c.get("items"), builder, seen, depth + 1):
+            out.append((w, f"{x}.all({v}, {cond})"))
+        if kind == "map":
+            for w, cond in _fits(v, f"each key of {shown}", spec[1], c.get("keys"), builder, seen, depth + 1):
+                out.append((w, f"{x}.all({v}, {cond})"))
+        return out
+    if kind == "struct":
+        name = spec[1]
+        if name in seen:
+            raise _Unchecked(f"{name} is recursive")
+        owner = builder.owners.get(name)
+        if owner is not None and (why := _validated_by(owner[0])):
+            raise _Unchecked(f"{name} has {why}, which celspresso can't check")
+        for f, fspec, fcons in builder.structs.get(name, []):
+            out += _fits(f"{x}.{f}", f"{shown}.{f}", fspec, fcons, builder, (*seen, name), depth)
+    return out
+
+
+def _ascii_safe(pattern: str) -> bool:
+    """Whether every string CEL's `matches` accepts for `pattern` also matches it in
+    Pydantic. CEL reads `\\d \\w \\s \\b` as ASCII and Pydantic as Unicode: a positive
+    class only grows, which keeps the answer, but a negated one (`\\D`, `[^\\d]`) or a word
+    boundary can turn a match into a non-match."""
+    depth, negated, i = 0, [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            nxt = pattern[i + 1]
+            if nxt in "bB" and depth == 0:
+                return False
+            if nxt.lower() in "dws" and (nxt.isupper() or any(negated)):
+                return False
+            i += 2
+            continue
+        if ch == "[":
+            depth += 1
+            neg = pattern.startswith("^", i + 1)
+            negated.append(neg)
+            i += 2 if neg else 1
+            if pattern.startswith("]", i):
+                i += 1  # a leading ] is a literal
+            continue
+        if ch == "]" and depth:
+            depth -= 1
+            negated.pop()
+        i += 1
+    return True
 
 
 def _joint_env(env: Env, other: Predicate | str) -> Env:
@@ -848,12 +1457,18 @@ _CEL_REFERENCE = """CEL quick reference:
 
 @dataclass(frozen=True)
 class Problem:
-    """One reason a rule was not accepted. `verdict` holds the evidence, when there is one."""
+    """One reason a rule was not accepted.
+
+    `condition` names the spec entry it concerns (an invariant, a `must_allow` case or an
+    `ensures` condition), `verdict` holds the evidence when there is one, and `row` names
+    the decision-table row it concerns ("the default" for a table's default).
+    """
 
     kind: ProblemKind
     message: str
-    invariant: str | None = None
+    condition: str | None = None
     verdict: Verdict | None = None
+    row: str | None = None
 
 
 @dataclass(frozen=True)
@@ -861,7 +1476,7 @@ class RuleCheck:
     """The result of `Env.check_rule`. `str()` is a report fit for a person or an LLM."""
 
     source: str
-    rule: Predicate | None
+    rule: Expr[Any] | None
     problems: tuple[Problem, ...]
 
     @property
@@ -1048,13 +1663,19 @@ class Expr(Generic[T]):
         data, so fields are read by name, not by their custom readers (`schema.Field`).
         Pass the Witness itself: `dict(w)` or `w.to_python()` is treated as host data,
         and readers run on it."""
+        return self._to_python(self._evaluate_raw(data))
+
+    def _evaluate_raw(self, data: Mapping[str, Any] | None) -> Any:
+        """The CEL value `e` gives for `data`, before conversion to the result type."""
         try:
-            raw = self._prog.evaluate(
+            return self._prog.evaluate(
                 self._host(data), self._env._fn_impls, self._env._limits, self._readers(data)
             )
         except _core.EvalError as exc:
             msg, eid, a, b, rendered = exc.args
             raise CelEvaluationError(msg, eid, (a, b), rendered) from None
+
+    def _to_python(self, raw: Any) -> T:
         return from_cel(raw, self._result_spec, self._env._builder)
 
     def explain(self, data: Mapping[str, Any] | None = None) -> Explanation:

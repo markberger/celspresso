@@ -15,12 +15,6 @@ the validator and the Z3 encoding read them as such. The Pydantic path converts 
   ints through unconverted.
 - *Found:* review of `celspresso.schema` (M1).
 
-### Witnesses for Pydantic models with field aliases fail to decode
-`full_name: str = Field(alias="fullName")` gives UNKNOWN with "witness fails model
-validation", because `PydanticAdapter.decode` passes `model_validate` the field names.
-- *Fix:* call `model_validate(data, by_name=True)` (Pydantic ≥ 2.11), or else map names to
-  aliases from `model_fields`.
-
 ### A Pydantic model can't contain a type from a custom adapter
 Pydantic refuses to build a model whose field is a foreign type unless
 `arbitrary_types_allowed` is set. Even then, `model_validate` would reject the value the
@@ -91,7 +85,54 @@ first entry), which are exact only up to 2**53.
   their decimal form.
 - *Found:* M4 review.
 
+### A compiled `re.Pattern` in field metadata makes every query on it UNKNOWN
+Pydantic runs a compiled pattern with Python's `re` and its flags, so celspresso neither
+assumes nor checks it. Queries that need the pattern then come back UNKNOWN, which breaks
+the rule that an in-subset expression is always decided.
+- *Fix:* refuse such a schema when the `Env` is built ("write the pattern as a string"),
+  rather than return UNKNOWN on each query.
+
+### A stdlib dataclass with its own `__setattr__` or `__new__` isn't flagged
+`_validated_by` catches an own `__init__` and `__post_init__`, but a `__setattr__` that
+changes values, or a `__new__`, goes unnoticed, so a built result can decode to a different
+value. This is rare.
+- *Fix:* treat a dataclass result as unverified when `__setattr__` or `__new__` isn't
+  `object`'s, and don't assume its fields' constraints of inputs.
+
 ## Verifier
+
+### Loosened constraints are dropped per struct, not per path
+
+When a validator may replace or change a field holding a struct (a parent's
+after-validator, an `AfterValidator` on the field), that struct's constraints
+are dropped everywhere it appears, not just under that field. This is sound but
+coarse: a rule over the same struct reached another way loses those
+assumptions too. Giving each loosened path its own struct copy would fix it.
+
+### A default that breaks its constraints gives UNKNOWN, not a counterexample
+
+A field whose default Pydantic doesn't validate (`x: int = Field(-1, ge=0)`)
+is no longer assumed to meet its constraints. The only input that breaks them
+is the one that leaves the field out, but a witness gives every field. So the
+solver's counterexample fails validation, and the verdict is UNKNOWN rather than
+REFUTED. Witnesses would need to be able to leave a defaulted field out.
+
+### Inputs changed after construction
+
+Fields assigned after construction without `validate_assignment`, and plain
+stdlib dataclasses (never validated), can break the constraints the verifier
+assumes. `evaluate` rejects such inputs as violating the schema, so the answer
+is never wrong, but a proof doesn't cover them. Generic models also get the
+struct name `Box[int]`, which CEL can't construct.
+
+### A built list of structs with list fields comes back unverified
+`[D{xs: o.small}]` with `returns=list[D]`, `o.small.map(x, D{xs: [x, x]})` and a nested
+`W{ds: [D{...}]}` give `unverified`: the generated `result.all(_r0, size(_r0.xs) <= 5)`
+fails the subset size check, because the items of a list the rule built aren't treated
+as bounded. That's an UNKNOWN on an in-subset rule.
+- *Fix:* bound the items of a built or comprehension-accumulated list in `sizes.rs` by
+  what built them, as is already done for a struct's fields. Also stop picking
+  `_check_fits`' message by matching "max_length" in the error text.
 
 ### The subset leaves out some useful formatting builtins
 Every `Env` accepts only celspresso's CEL subset (`crates/celspresso-verify/src/subset.rs`): builtins are
@@ -213,6 +254,35 @@ formatted into the `MM DD YY` boxes that forms use. The timestamp accessors
 
 ## API surface
 
+### A table's generated source shows through in some messages
+
+A table is checked as one generated `w1 ? t1 : ... : [t][1]` expression, and a
+few messages still speak of that text rather than the rows:
+- an example on which no row matches fails with "index out of range: 1";
+- `diff` shows a no-match as `error (index out of range: 1)`, and its old/new
+  are the generated ternary;
+- a lint warning inside a row has no `row` and a span in the generated text;
+- results of different types give "no matching overload for '?:'" with no row
+  named.
+Fix by mapping a no-match failure to the `NoRowMatches` text, linting each row
+on its own, and naming the row whose result type disagrees. SARIF/JSON also put
+every table problem on the table's line, not the row's.
+
+### Errors don't pickle
+
+`CelEvaluationError`, `_CompileFailure` and the table errors built on them
+(`TableRowError`, `NoRowMatches`) don't round-trip through `pickle`: their
+`__init__` takes more arguments than `args` holds. That matters once rules are
+checked in worker processes (multiprocessing, celery). Fix at the base with
+`__reduce__`.
+
+### Rule-file rough edges around tables
+- A quoted dotted rule name (`[rules."a.b"]`) is reported on the `[rules]` header's line:
+  `_toml_line` splits on `.` and ignores the quotes.
+- A table that is malformed in the *old* file (no `rows`, unknown keys) makes `diff` exit 2
+  instead of reporting the old rule as invalid, as it does for an old rule that doesn't
+  compile.
+
 ### `Env` and `Expr` aren't picklable
 The design says they pickle as (schema references, source), so `ProcessPoolExecutor`
 works. Neither defines `__reduce__`, and the Rust `Core` and `Program` can't be pickled.
@@ -223,3 +293,103 @@ works. Neither defines `__reduce__`, and the Rust `Core` and `Program` can't be 
 ### The CLI's `vars = {...}` can't declare structs
 Rule files with inline `vars` accept only type names, so declared structs and adapters
 need `env = "module:attr"`. This is acceptable for now.
+
+### A set result with max_length is checked before duplicates collapse
+`Annotated[set[int], Field(max_length=2)]` built from `[1, 1, 1]` is reported `violates`,
+but Pydantic accepts it as `{1}`. The check is sound (sufficient), only too strict.
+- *Fix:* report a failed size check on a set as `unverified`, not `violates`.
+- *Found:* review of the result-boundary change.
+
+### Check-only constraints are invisible on `Constraints`
+`multiple_of`, `Literal[True]` and validator markers live in `Constraints._checks`, which
+is left out of `repr` and equality, so two constraint sets that check differently compare
+equal.
+- *Fix:* make them public fields once they are also assumed of inputs.
+- *Found:* review of the result-boundary change.
+
+### Map constraints no map can meet are accepted
+`dict[Literal["a"], int]` with `min_length=2` declares fine; every proof over it then
+holds vacuously. Scalar bounds raise "no value satisfies" for this.
+- *Fix:* check key `one_of` size (and bool keys) against `min_length` when declaring.
+- *Found:* review of the result-boundary change.
+
+### `annotated_types.Not(...)` crashes type conversion
+"unhashable type: 'Not'" from the `tp in _SCALARS` lookup.
+- *Fix:* catch `TypeError` there, or test hashability first.
+- *Found:* review of the result-boundary change.
+
+### Sub-microsecond durations and timestamps are truncated when decoded
+`E{d: duration('1ns')}` with `ensures result.d > duration('0s')` is accepted, but the
+Python value is `timedelta(0)`.
+- *Fix:* have `_fits` require whole microseconds of a built duration or timestamp.
+- *Found:* review of the result-boundary change.
+
+### IntFlag fields are assumed to be one of their single flags
+An `IntFlag` field is lowered as `one_of` its members, so `p != 3` is PROVED although
+`R|W == 3` is a valid value: a false input assumption.
+- *Fix:* lower IntFlag as an int in `[0, OR of all flags]` (or with a bitmask check).
+- *Found:* review of the result-boundary change (predates it).
+
+### Patterns under `regex_engine="python-re"` are still assumed of inputs
+Pydantic then runs patterns with Python's `re` (`$` also matches before a final newline),
+so assuming them with CEL's semantics can exclude valid inputs. Results of such a class
+are already unverified.
+- *Fix:* don't assume string patterns of a class configured with the python-re engine.
+- *Found:* review of the result-boundary change.
+
+### Custom adapters' `decode` is trusted to accept any fitting value
+`_fits` can't see validation inside a third-party `TypeAdapter.decode`.
+- *Fix:* let an adapter declare a class unverifiable, or document the contract.
+- *Found:* review of the result-boundary change.
+
+### Two Decimal `multiple_of` steps can't be merged
+`_intersect` uses `math.lcm`, which raises TypeError for Decimal steps (only reachable by
+merging `constraints_from` with Annotated metadata).
+- *Fix:* take the lcm in units after scaling, or mark the field unverified.
+- *Found:* review of the result-boundary change.
+
+### A decision-table example no row matches reports the generated sentinel
+With no default, `Spec(examples=...)` on an input no row matches says "evaluation fails:
+index out of range: 1 | [(...)][1]" rather than "no row matches".
+`celspresso diff` shows it too ("1 -> error (index out of range: 1)") when a default is
+dropped.
+- *Fix:* run examples through `matching_row` first in `DecisionTable.check`; in diff,
+  describe a sentinel error as "no row matches".
+- *Found:* review of decision tables.
+
+### RuleSet and check_rule don't take a DecisionTable
+They need `table.expr` or `table.source`, which loses the table checks, and
+`RuleSet.may_error` flags the no-default sentinel on every table without a default.
+- *Fix:* accept a `DecisionTable` and dispatch to `table.check`.
+- *Found:* review of decision tables.
+
+### A shadowed row's message names every earlier row
+"small loss and big loss catch every input it matches", even when one row suffices.
+- *Fix:* find a minimal covering subset (one solver call per earlier row).
+- *Found:* review of decision tables.
+
+### YAML line numbers can land inside a table
+`_yaml_line` matches `name:` at any depth, so a string rule named `rows`, `when`, `then`,
+`name` or `default` after a table resolves to a row's line.
+- *Fix:* match only keys at the rules section's indentation.
+- *Found:* review of decision tables.
+
+### Some decision-table errors and messages still point at generated source
+Rows whose results have different types, a table deeper than the nesting limit (~198
+rows), and an invalid table in `celspresso diff` report positions in the generated
+ternary, not a row. "X catches every input it matches" is also said when X's condition
+fails (rather than holds) on those inputs.
+- *Fix:* type-check results per row against the first; cap rows with a clear message;
+  build diff sources through `DecisionTable`; reword when earlier conditions can fail.
+- *Found:* review of decision tables.
+
+### TOML line numbers for less common table spellings
+`[rules."a.b"]`, `[[rules.t.rows]]`, top-level `rules.t.rows = [...]` and `t.rows = [...]`
+inside `[rules]` fall back to a section line or 1.
+- *Fix:* parse TOML keys properly (tomllib keeps no positions; a small key tokenizer).
+- *Found:* review of decision tables.
+
+### `unique=True` costs one solver call per pair of rows
+About 18k calls at 190 rows.
+- *Fix:* one query per row against the disjunction of later rows, then pair up only hits.
+- *Found:* review of decision tables.

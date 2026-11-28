@@ -236,7 +236,7 @@ def test_renamed_function_and_table_mapping() -> None:
     def dbl(n: int) -> int:
         return n * 2
 
-    env = Env(n=int, code=str).extend(functions=[dbl]).table("price", {"a": 10, "b": 20})
+    env = Env(n=int, code=str).extend(functions=[dbl]).lookup("price", {"a": 10, "b": 20})
     assert env.compile("double_it(n) + price[code]").evaluate({"n": 2, "code": "b"}) == 24
     with pytest.raises(CelEvaluationError):
         env.compile("price[code]").evaluate({"n": 0, "code": "zzz"})
@@ -549,7 +549,7 @@ def test_spec_validation_and_reuse() -> None:
     from celspresso import Spec
 
     env = Env(x=int)
-    spec = Spec({"small": "x < 10"}, require=["x == 1"], examples=[({"x": 3}, True)], assumptions="x >= 0")
+    spec = Spec({"small": "x < 10"}, must_allow=["x == 1"], examples=[({"x": 3}, True)], assumptions="x >= 0")
     assert spec.assumptions == ("x >= 0",)
     assert spec.check(env.predicate("x < 5")).ok
     assert not spec.check(env.predicate("x < 50")).ok
@@ -608,13 +608,16 @@ def test_spec_is_a_read_only_value() -> None:
     with pytest.raises(TypeError, match="unhashable"):
         hash(spec)
     assert spec == Spec(["x < 10"], examples=[({"x": 1}, True)])
-    with pytest.raises(TypeError, match="compiled Predicate"):
+    with pytest.raises(TypeError, match="compiled rule"):
         spec.check("x < 5")  # type: ignore[arg-type]
     import copy
     import pickle
 
     assert copy.deepcopy(spec) == spec
     assert pickle.loads(pickle.dumps(spec)) == spec
+    full = Spec(ensures={"small": "result < 10"}, returns=int, examples=[({"x": 1}, 2)]).assuming("x > 0")
+    assert pickle.loads(pickle.dumps(full)) == full
+    assert (full.returns, dict(full.ensures), full.assumptions) == (int, {"small": "result < 10"}, ("x > 0",))
 
 
 def test_removed_env_options_say_so() -> None:

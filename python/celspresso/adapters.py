@@ -44,6 +44,7 @@ reads a relation that isn't itself a list. See `schema.Field`.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import typing
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -80,6 +81,13 @@ def constraints_from(metadata: Iterable[Any]) -> Constraints:
     return _constraints_of(cons)
 
 
+@functools.cache
+def _has_by_name() -> bool:
+    import pydantic
+
+    return tuple(int(p) for p in pydantic.VERSION.split(".")[:2]) >= (2, 11)
+
+
 class PydanticAdapter:
     """Pydantic models, as structs of their fields; witnesses via `model_validate`."""
 
@@ -101,7 +109,19 @@ class PydanticAdapter:
         return ctx.struct(tp, build)
 
     def decode(self, tp: Any, data: dict[str, Any]) -> Any:
-        return tp.model_validate(data)
+        # `data` is keyed by field name, not alias, and holds CEL values (an enum as its
+        # value), so validate by name and leniently
+        if _has_by_name():
+            # by_alias off too: else a field whose alias is another field's name takes
+            # that field's value
+            return tp.model_validate(data, strict=False, by_alias=False, by_name=True)
+        aliased = {}  # Pydantic < 2.11 has no by_name
+        for name, value in data.items():
+            info = tp.model_fields.get(name)
+            alias = getattr(info, "validation_alias", None)
+            alias = alias if isinstance(alias, str) else getattr(info, "alias", None)
+            aliased[alias if isinstance(alias, str) else name] = value
+        return tp.model_validate(aliased, strict=False)
 
 
 class DataclassAdapter:
@@ -118,6 +138,12 @@ class DataclassAdapter:
         return ctx.struct(tp, build)
 
     def decode(self, tp: Any, data: dict[str, Any]) -> Any:
+        if getattr(tp, "__pydantic_validator__", None) is not None and _has_by_name():
+            # a Pydantic dataclass: validated like a model (by name, leniently), since
+            # calling it would apply strict mode and aliases to CEL values
+            import pydantic
+
+            return pydantic.TypeAdapter(tp).validate_python(data, strict=False, by_alias=False, by_name=True)
         init = {f.name for f in dataclasses.fields(tp) if f.init}
         try:
             return tp(**{k: v for k, v in data.items() if k in init})

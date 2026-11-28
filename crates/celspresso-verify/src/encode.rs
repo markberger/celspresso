@@ -334,11 +334,12 @@ impl Encoder {
                 }
                 self.soft.push(len.le(Int::from_i64(2)));
                 let val_cons = cons.and_then(|c| c.items.as_deref());
+                let key_cons = cons.and_then(|c| c.keys.as_deref());
                 let mut slots = Vec::with_capacity(n);
                 for i in 0..n {
                     let live = len.gt(Int::from_i64(i as i64));
                     let from = self.assumptions.len();
-                    let k = self.mk_input(kt, &format!("{path}{{key{i}}}"), None, depth + 1);
+                    let k = self.mk_input(kt, &format!("{path}{{key{i}}}"), key_cons, depth + 1);
                     let v = self.mk_input(vt, &format!("{path}{{val{i}}}"), val_cons, depth + 1);
                     self.guard_since(from, &live);
                     self.pin_dead(&live, &[&k, &v]);
@@ -647,6 +648,9 @@ impl Encoder {
                     self.bounded = true;
                 }
                 let init = self.enc(c, &comp.accu_init);
+                // the evaluator computes the initial value up front, so its error is the
+                // comprehension's even if nothing reads it (`cel.bind(r, 1 / x, true)`)
+                let init_err = init.err.clone();
                 self.locals.push((comp.accu_var.clone(), init));
                 let accu_idx = self.locals.len() - 1;
                 let mut stopped = ff();
@@ -673,7 +677,7 @@ impl Encoder {
                 }
                 let mut res = self.enc(c, &comp.result);
                 self.locals.truncate(accu_idx);
-                res.err = or(&[&res.err, &range.err]);
+                res.err = or(&[&res.err, &range.err, &init_err]);
                 res
             }
             ExprKind::Call { function, args, .. } if function == ops::OPT_SELECT && args.len() == 2 => {

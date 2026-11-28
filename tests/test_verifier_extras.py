@@ -1,4 +1,4 @@
-"""Milestone 3 verifier features: bounds, function contracts, proof sampling, verify_all."""
+"""Milestone 3 verifier features: bounds, function contracts, proof sampling, check_all."""
 
 import datetime as dt
 from typing import Annotated, Literal
@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 import pytest
 from pydantic import BaseModel, Field
 
-from celspresso import Bounds, CelSubsetError, CelTypeError, Env, RuleSet, function
+from celspresso import Bounds, CelEvaluationError, CelSubsetError, CelTypeError, Env, RuleSet, Spec, function
 from celspresso._env import _debug_options
 
 
@@ -109,19 +109,31 @@ def test_proof_sampling() -> None:
         _debug_options(Env(x=int), sample_proofs=-1)
 
 
-def test_ruleset_verify_all() -> None:
+def test_ruleset_check_all() -> None:
     rs = RuleSet(
         {
             "small": env.predicate("order.total_cents <= 1000"),
             "gold": env.predicate("order.tier == 'gold'"),
             "fee": env.expr("order.days * 2"),
+            "band": env.decision_table([("order.total_cents <= 1000", "true")], default="false"),
         },
         assumptions=["order.days < 30"],
     )
-    checks = rs.verify_all({"cheap": "order.total_cents <= 5000"})
-    assert set(checks) == {"small", "gold"}
+    checks = rs.check_all({"cheap": "order.total_cents <= 5000"})
+    # every rule gets a result: a value rule isn't skipped (which would read as ok)
+    assert set(checks) == {"small", "gold", "fee", "band"}
     assert checks["small"].ok
+    assert checks["band"].ok
     assert not checks["gold"].ok
+    assert [p.kind for p in checks["fee"].problems] == ["invalid"]
+    fees = rs.check_all(Spec(ensures={"small fee": "result < 60"}))
+    assert fees["fee"].ok, str(fees["fee"])
+    assert (
+        rs.evaluate({"order": {"total_cents": 5, "tier": "gold", "days": 1, "items": [], "notes": []}})[
+            "band"
+        ]
+        is True
+    )
 
 
 def test_comprehensions_over_a_nullable_list() -> None:
@@ -140,3 +152,16 @@ def test_comprehensions_over_a_nullable_list() -> None:
     assert v.counterexample.relevant == {"t.tags": None}
     found = e.predicate("t.tags != null && t.tags.exists(x, x == 'y') && size(t.tags) == 2").satisfiable()
     assert found.proved
+
+
+def test_an_unused_argument_that_fails_still_fails() -> None:
+    # the evaluator computes bound values (and a definition's arguments) up front, so the
+    # verifier must count their errors even when nothing reads them
+    env = Env(x=int).define("always_one", "1", params={"v": int})
+    for src in ("cel.bind(r, 10 / x, true)", "always_one(10 / x) == 1"):
+        p = env.predicate(src)
+        v = p.never_errors()
+        assert v.refuted, src
+        assert v.counterexample == {"x": 0}, src
+        with pytest.raises(CelEvaluationError):
+            p.evaluate({"x": 0})
