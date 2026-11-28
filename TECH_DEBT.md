@@ -85,6 +85,20 @@ first entry), which are exact only up to 2**53.
   their decimal form.
 - *Found:* M4 review.
 
+### A compiled `re.Pattern` in field metadata makes every query on it UNKNOWN
+Pydantic runs a compiled pattern with Python's `re` and its flags, so celspresso neither
+assumes nor checks it. Queries that need the pattern then come back UNKNOWN, which breaks
+the rule that an in-subset expression is always decided.
+- *Fix:* refuse such a schema when the `Env` is built ("write the pattern as a string"),
+  rather than return UNKNOWN on each query.
+
+### A stdlib dataclass with its own `__setattr__` or `__new__` isn't flagged
+`_validated_by` catches an own `__init__` and `__post_init__`, but a `__setattr__` that
+changes values, or a `__new__`, goes unnoticed, so a built result can decode to a different
+value. This is rare.
+- *Fix:* treat a dataclass result as unverified when `__setattr__` or `__new__` isn't
+  `object`'s, and don't assume its fields' constraints of inputs.
+
 ## Verifier
 
 ### A built list of structs with list fields comes back unverified
