@@ -101,6 +101,30 @@ value. This is rare.
 
 ## Verifier
 
+### Loosened constraints are dropped per struct, not per path
+
+When a validator may replace or change a field holding a struct (a parent's
+after-validator, an `AfterValidator` on the field), that struct's constraints
+are dropped everywhere it appears, not just under that field. This is sound but
+coarse: a rule over the same struct reached another way loses those
+assumptions too. Giving each loosened path its own struct copy would fix it.
+
+### A default that breaks its constraints gives UNKNOWN, not a counterexample
+
+A field whose default Pydantic doesn't validate (`x: int = Field(-1, ge=0)`)
+is no longer assumed to meet its constraints. The only input that breaks them
+is the one that leaves the field out, but a witness gives every field. So the
+solver's counterexample fails validation, and the verdict is UNKNOWN rather than
+REFUTED. Witnesses would need to be able to leave a defaulted field out.
+
+### Inputs changed after construction
+
+Fields assigned after construction without `validate_assignment`, and plain
+stdlib dataclasses (never validated), can break the constraints the verifier
+assumes. `evaluate` rejects such inputs as violating the schema, so the answer
+is never wrong, but a proof doesn't cover them. Generic models also get the
+struct name `Box[int]`, which CEL can't construct.
+
 ### A built list of structs with list fields comes back unverified
 `[D{xs: o.small}]` with `returns=list[D]`, `o.small.map(x, D{xs: [x, x]})` and a nested
 `W{ds: [D{...}]}` give `unverified`: the generated `result.all(_r0, size(_r0.xs) <= 5)`
@@ -229,6 +253,20 @@ formatted into the `MM DD YY` boxes that forms use. The timestamp accessors
 - *Found:* claim-form walkthrough.
 
 ## API surface
+
+### A table's generated source shows through in some messages
+
+A table is checked as one generated `w1 ? t1 : ... : [t][1]` expression, and a
+few messages still speak of that text rather than the rows:
+- an example on which no row matches fails with "index out of range: 1";
+- `diff` shows a no-match as `error (index out of range: 1)`, and its old/new
+  are the generated ternary;
+- a lint warning inside a row has no `row` and a span in the generated text;
+- results of different types give "no matching overload for '?:'" with no row
+  named.
+Fix by mapping a no-match failure to the `NoRowMatches` text, linting each row
+on its own, and naming the row whose result type disagrees. SARIF/JSON also put
+every table problem on the table's line, not the row's.
 
 ### Errors don't pickle
 

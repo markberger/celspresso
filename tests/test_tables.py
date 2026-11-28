@@ -261,9 +261,12 @@ def test_diff_compiles_table_rows_on_their_own(tmp_path: Path, capsys: pytest.Ca
 
 
 def test_table_errors_are_the_usual_error_classes() -> None:
-    from celspresso import CelEvaluationError, CelTypeError, TableRowError
+    from celspresso import CelEvaluationError, CelSyntaxError, CelTypeError, TableRowError
 
-    with pytest.raises(CelTypeError) as info:
+    # each is also the error it wraps, as plain compile raises it
+    with pytest.raises(CelTypeError):
+        X.decision_table([("x > 0", "'a'")], default="1").expr
+    with pytest.raises(CelSyntaxError) as info:
         X.decision_table([("x >", "1")]).expr
     err = info.value
     assert isinstance(err, TableRowError)
@@ -352,3 +355,34 @@ def test_problem_json_names_the_row() -> None:
 
     r = X.decision_table([("true", "1")], default="0").check()
     assert _problem_json(r.problems[0])["row"] == "the default"
+
+
+def test_diff_counts_turning_unique_on_as_a_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from celspresso._cli import main
+
+    rows = '[{ when = "x > 0", then = "1" }, { when = "x > 5", then = "2" }]'
+    body = '[vars]\nx = "int"\n\n[rules.r]\ndefault = "0"\n{unique}rows = ' + rows + "\n"
+    old, new = tmp_path / "old.toml", tmp_path / "new.toml"
+    old.write_text(body.replace("{unique}", ""))
+    new.write_text(body.replace("{unique}", "unique = true\n"))
+    assert main(["diff", str(old), str(new)]) != 0
+    out = capsys.readouterr().out
+    assert "unique is now on" in out
+    assert "overlap" in out or "both match" in out
+
+
+def test_problems_name_the_row_even_when_it_fails() -> None:
+    bad = X.decision_table([("x > 0", "1"), ("x >", "2")]).check()
+    assert [(p.kind, p.row) for p in bad.problems] == [("invalid", "row 2")]
+    # row 2's condition fails where row 1 doesn't match: that row is named
+    t = X.decision_table([("x > 0", "1"), ("10 / x > 1", "2")], default="0").check(Spec(returns=int))
+    assert ("may_error", "row 2") in [(p.kind, p.row) for p in t.problems], str(t)
+
+
+def test_table_options_are_validated() -> None:
+    with pytest.raises(ValueError, match="the default"):
+        X.decision_table({"the default": ("x > 0", "1")})
+    with pytest.raises(TypeError, match="CEL string"):
+        X.decision_table([("x > 0", "1")], default=5)  # type: ignore[arg-type]

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cache, cached_property
 from itertools import combinations
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._env import Predicate, Problem, RuleCheck
-from ._errors import CelError, CelEvaluationError, CelTypeError, _CompileFailure
+from ._errors import CelError, CelEvaluationError, _CompileFailure
 from ._spec import Spec
 
 if TYPE_CHECKING:
@@ -34,12 +34,16 @@ class Row:
 TablePart = Literal["when", "then", "default"]
 
 
-class TableRowError(CelTypeError):
+class TableRowError(_CompileFailure):
     """A row's condition or result, or the table's default, doesn't compile.
 
-    A CelTypeError, so code that catches compile errors catches this too. `row` names the
-    row (None for the default) and `part` says which text failed; `source` and
-    `diagnostics` are that text's own, and `__cause__` is the original error."""
+    Each one is also an instance of the error it wraps (a CelSyntaxError, CelTypeError or
+    CelSubsetError), so code that catches those catches this too. `row` names the row
+    (None for the default) and `part` says which text failed; `source` and `diagnostics`
+    are that text's own, and `__cause__` is the original error."""
+
+    row: str | None
+    part: TablePart
 
     def __init__(self, row: str | None, part: TablePart, cause: _CompileFailure) -> None:
         self.row = row
@@ -49,6 +53,16 @@ class TableRowError(CelTypeError):
         what = {"when": "condition", "then": "result", "default": ""}[part]
         where = "the default" if row is None else f"{row}'s {what}"
         CelError.__init__(self, f"{where}: {cause}")
+
+
+def _row_error(row: str | None, part: TablePart, cause: _CompileFailure) -> TableRowError:
+    return _row_error_class(type(cause))(row, part, cause)
+
+
+@cache
+def _row_error_class(base: type[_CompileFailure]) -> type[TableRowError]:
+    # a TableRowError that is also a `base`, under the same name
+    return type("TableRowError", (TableRowError, base), {"__module__": TableRowError.__module__})
 
 
 class NoRowMatches(CelEvaluationError, LookupError):
@@ -92,6 +106,10 @@ class DecisionTable:
         names = [r.name for r in parsed]
         if len(set(names)) != len(names):
             raise ValueError(f"row names must be distinct: {names}")
+        if "the default" in names:
+            raise ValueError("'the default' names the table's default; give the row another name")
+        if default is not None and not isinstance(default, str):
+            raise TypeError(f"a table's default is a CEL string, got {default!r}")
         object.__setattr__(self, "env", env)
         object.__setattr__(self, "rows", parsed)
         object.__setattr__(self, "default", default)
@@ -114,7 +132,7 @@ class DecisionTable:
             try:
                 self.env.compile(self.default)
             except _CompileFailure as e:
-                raise TableRowError(None, "default", e) from e
+                raise _row_error(None, "default", e) from e
         return self.env.compile(self.source)
 
     @cached_property
@@ -125,11 +143,11 @@ class DecisionTable:
             try:
                 when = self.env.predicate(row.when)
             except _CompileFailure as e:
-                raise TableRowError(row.name, "when", e) from e
+                raise _row_error(row.name, "when", e) from e
             try:
                 then = self.env.compile(row.then)
             except _CompileFailure as e:
-                raise TableRowError(row.name, "then", e) from e
+                raise _row_error(row.name, "then", e) from e
             out.append((when, then))
         return out
 
@@ -167,7 +185,7 @@ class DecisionTable:
             whens = [w for w, _ in self._parts]
             self.expr  # noqa: B018 - compiles: every result has one type
         except CelError as e:
-            return RuleCheck(self.source, None, (Problem("invalid", str(e)),))
+            return RuleCheck(self.source, None, (Problem("invalid", str(e), row=getattr(e, "row", None)),))
         problems: list[Problem] = []
 
         def undecided(what: str, v: Verdict, row: str | None = None) -> None:
@@ -186,7 +204,10 @@ class DecisionTable:
                     # earlier rows decide every input it matches, unless a condition fails first
                     earlier = self.env.predicate(_any(whens[:i]))
                     catch = w.implies(earlier, assuming=assuming, timeout=timeout).proved
-                    verb = ("catch" if i > 1 else "catches") if catch else "catch or fail on"
+                    if catch:
+                        verb = "catch" if i > 1 else "catches"
+                    else:
+                        verb = "catch or fail on" if i > 1 else "catches or fails on"
                     why = f": {_names(self.rows[:i])} {verb} every input it matches"
                 msg = f"{row.name} never decides anything{why}"
                 problems.append(Problem("shadowed", msg, None, v, row.name))
@@ -233,12 +254,23 @@ class DecisionTable:
         w = p.verdict.witness if p.verdict is not None else None
         if w is None:
             return p
-        try:
-            name = self.matching_row(w)
-        except Exception:  # noqa: BLE001 - a nicety; the witness is the evidence
+        where = self._deciding(w)
+        if where is None:
             return p
-        where = name if name is not None else "the default"
         return Problem(p.kind, f"{where}: {p.message}", p.condition, p.verdict, where)
+
+    def _deciding(self, data: Mapping[str, Any]) -> str | None:
+        """The row that decides `data`, the default, or the row whose condition fails on
+        it first (None if even that can't be told)."""
+        for row, (when, _) in zip(self.rows, self._parts, strict=True):
+            try:
+                if when.evaluate(data):
+                    return row.name
+            except CelEvaluationError:  # noqa: PERF203 - stops at the first failure
+                return row.name
+            except Exception:  # noqa: BLE001 - a nicety; the witness is the evidence
+                return None
+        return "the default"
 
 
 def _rows(rows: Sequence[Row | tuple[str, str]] | Mapping[str, tuple[str, str]]) -> tuple[Row, ...]:

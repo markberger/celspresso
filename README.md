@@ -225,12 +225,16 @@ A rule can also be a decision table:
 ```toml
 [rules.refund]
 default = "Decision{action: 'deny', amount_cents: 0}"   # optional
-rows = [
-  { name = "small loss", when = "order.status == 'lost' && order.total_cents <= 50000",
-    then = "Decision{action: 'refund', amount_cents: order.total_cents}" },
-  { name = "big loss", when = "order.status == 'lost'",
-    then = "Decision{action: 'escalate', amount_cents: 0}" },
-]
+
+[[rules.refund.rows]]
+name = "small loss"
+when = "order.status == 'lost' && order.total_cents <= 50000"
+then = "Decision{action: 'refund', amount_cents: order.total_cents}"
+
+[[rules.refund.rows]]
+name = "big loss"
+when = "order.status == 'lost'"
+then = "Decision{action: 'escalate', amount_cents: 0}"
 ```
 
 `celspresso check rules.toml` runs `check_rule` on every rule and exits non-zero if any is rejected. `celspresso diff rules.toml --against main` compares each rule with its version at a git revision. Instead of a text diff, it reports what the change *does*:
@@ -248,12 +252,12 @@ rules.toml:7: lost: rejected
 0 of 1 rules proved ok
 ```
 
-Old and new rules are compared only under the assumptions both versions share, so adding an assumption can't hide a change. Edits to the invariants, `must_allow` entries or assumptions are listed too, and then every rule is rechecked, not just the added and changed ones (`--no-check` skips the checks). A file renamed in git has no old version under its new path, so all its rules show as `added`.
+Old and new rules are compared only under the assumptions both versions share, so adding an assumption can't hide a change. Edits to the invariants, `must_allow` and `ensures` entries, the result type (`returns`) or assumptions are listed too, and then every rule is rechecked, not just the added and changed ones (`--no-check` skips the checks). A file renamed in git has no old version under its new path, so all its rules show as `added`.
 
 Both commands take `--format markdown` (for a pull-request comment), `json`, or `sarif` (for GitHub code scanning). Rewrites the prover can't decide are reported as `undecided`, never as unchanged. Exit status:
 
 - **0**: everything was proved.
-- **1**: `check` rejected a rule; or `diff` found a rule in the new file that is invalid or undecided, or that fails its check. With `--fail-on-change`, `diff` also exits 1 on any change to a rule's behaviour, an invariant, a `must_allow` entry or an assumption.
+- **1**: `check` rejected a rule; or `diff` found a rule in the new file that is invalid or undecided, or that fails its check. With `--fail-on-change`, `diff` also exits 1 on any change to a rule's behaviour, an invariant, a `must_allow` or `ensures` entry, the result type or an assumption. Turning a table's `unique` on or off counts as a change too.
 - **2**: the command line or the file can't be used, for example a file with no rules or a condition that doesn't compile. Internal errors also exit 2, so a crash never looks like a rejected rule.
 
 ## Verdicts are never guesses

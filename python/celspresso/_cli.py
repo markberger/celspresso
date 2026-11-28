@@ -583,6 +583,11 @@ def _rule_change(
         return Change(name, "added", a, b)
     if pa is None:
         return Change(name, "added", a, b, reason=f"the old version didn't compile: {old_error}")
+    ta, tb = tables
+    if ta is not None and tb is not None and ta.unique != tb.unique:
+        # same results, but check now asks (or no longer asks) that no two rows overlap
+        why = f"unique is now {'on' if tb.unique else 'off'}"
+        return Change(name, "changed", a, b, reason=why)
     if pa.canonical == pb.canonical:
         return Change(name, "unchanged", a, b)
     if "dyn" not in (pa.output_type, pb.output_type) and pa.output_type != pb.output_type:
