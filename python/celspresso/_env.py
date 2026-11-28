@@ -278,12 +278,33 @@ class Env:
             low, c = lower(spec, cons)
             return low, core_view(c)
 
+        # fields whose constraints can't be assumed of an instance: ones code on the class
+        # may change after Pydantic checks them, and defaults Pydantic never checks
+        loose: dict[str, frozenset[str] | object] = {}
+        for n in self._builder.structs:
+            owner = self._builder.owners.get(n)
+            if owner is not None:
+                rewritten = _rewritten_fields(owner[0])
+                loose[n] = rewritten if rewritten is _ALL else rewritten | _unchecked_defaults(owner[0])
+        # ...nor of any struct such a field (or a value a validator function returns) holds:
+        # the code can replace or change it. By struct name, so wherever the struct appears
+        tainted: set[str] = set()
+        for n, fields in self._builder.structs.items():
+            fl = loose.get(n, frozenset())
+            for f, spec, c in fields:
+                if fl is _ALL or f in fl or (c and "opaque" in c):  # type: ignore[operator]
+                    tainted |= _structs_in(spec)
+        tainted |= {t for spec, c in self._vars.values() if c and "opaque" in c for t in _structs_in(spec)}
+        todo = list(tainted)
+        while todo:
+            for _, spec, _ in self._builder.structs.get(todo.pop(), []):
+                new = _structs_in(spec) - tainted
+                tainted |= new
+                todo += new
+
         def struct_fields(name: str, fields: list[Any]) -> list[Any]:
-            # fields that code on the class may change after Pydantic checks them: their
-            # constraints can't be assumed of an instance
-            owner = self._builder.owners.get(name)
-            loose = _rewritten_fields(owner[0]) if owner is not None else frozenset()
-            return [(f, *core(s, None if loose is _ALL or f in loose else c)) for f, s, c in fields]
+            fl = _ALL if name in tainted else loose.get(name, frozenset())
+            return [(f, *core(s, None if fl is _ALL or f in fl else c)) for f, s, c in fields]  # type: ignore[operator]
 
         structs = [(n, struct_fields(n, fields)) for n, fields in self._builder.structs.items()]
         variables = [(n, *core(spec, cons)) for n, (spec, cons) in self._vars.items()]
@@ -813,7 +834,8 @@ class Env:
                     undecided(f"that it allows '{name}'", v, name)
         if spec.ensures:
             problems += self._check_ensures(expr, spec.ensures, assuming, timeout)
-        if not isinstance(expr, Predicate):
+        if not isinstance(expr, Predicate) or spec.returns is not None:
+            # a true/false rule too: `returns` may narrow bool (Literal[True], a validator)
             problems += self._check_fits(expr, spec, assuming, timeout)
         return RuleCheck(src, expr, tuple(problems))
 
@@ -1038,6 +1060,70 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _unchecked_defaults(cls: Any) -> frozenset[str]:
+    """The fields of a Pydantic class whose default Pydantic doesn't validate and that
+    doesn't meet the field's own constraints (so an instance may break them)."""
+    fields = getattr(cls, "__pydantic_fields__", None)
+    config = getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {}
+    if not fields or config.get("validate_default"):
+        return frozenset()
+    from pydantic import TypeAdapter
+    from pydantic_core import PydanticUndefined
+
+    out = set()
+    for name, f in fields.items():
+        if f.validate_default or (f.default is PydanticUndefined and f.default_factory is None):
+            continue
+        try:
+            value = f.get_default(call_default_factory=True, validated_data={})
+            tp: Any = typing.Annotated[(f.annotation, *f.metadata)] if f.metadata else f.annotation
+            ok = TypeAdapter(tp).validate_python(value) == value
+        except Exception:  # noqa: BLE001 - a default we can't vouch for
+            ok = False
+        if not ok:
+            out.add(name)
+    return frozenset(out)
+
+
+def _plain_equality(cls: Any) -> bool:
+    """Whether instances are equal exactly when their fields are: the == Pydantic or
+    dataclasses generate, over every field."""
+    from pydantic import BaseModel
+
+    if isinstance(cls, type) and issubclass(cls, BaseModel):
+        return cls.__eq__ is BaseModel.__eq__
+    if dataclasses.is_dataclass(cls) and isinstance(cls, type):
+        eq = getattr(cls.__eq__, "__code__", None)
+        params = getattr(cls, "__dataclass_params__", None)
+        generated = eq is not None and eq.co_filename == "<string>"  # dataclasses exec's it
+        return bool(params and params.eq and generated and all(f.compare for f in dataclasses.fields(cls)))
+    return False
+
+
+def _holds_a_set(name: str, builder: SchemaBuilder, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether struct `name` has a set somewhere in it (Python compares sets unordered,
+    CEL the lists they come from in order)."""
+    if name in seen:
+        return True
+    for _, spec, cons in builder.structs.get(name, []):
+        if cons and cons.get("distinct"):
+            return True
+        if any(_holds_a_set(n, builder, seen | {name}) for n in _structs_in(spec)):
+            return True
+    return False
+
+
+def _structs_in(spec: TypeSpec) -> set[str]:
+    """The names of the structs a type spec mentions."""
+    if isinstance(spec, tuple):
+        if len(spec) == 2 and spec[0] == "struct" and isinstance(spec[1], str):
+            return {spec[1]}
+        return set().union(*(_structs_in(s) for s in spec)) if spec else set()
+    if isinstance(spec, list):
+        return set().union(*(_structs_in(s) for s in spec)) if spec else set()
+    return set()
+
+
 def _validated_by(cls: Any, *, decorated: bool = True) -> str | None:
     """The validation code a class runs on construction, beyond its declared constraints
     (leaving out its validator decorators when not `decorated`)."""
@@ -1076,6 +1162,9 @@ def _validated_by(cls: Any, *, decorated: bool = True) -> str | None:
     if dataclasses.is_dataclass(cls):
         if any(not f.init for f in dataclasses.fields(cls)):
             return "a field with init=False (decoding replaces it)"
+        fields = getattr(cls, "__dataclass_fields__", {}).values()
+        if any(f._field_type is dataclasses._FIELD_INITVAR for f in fields):  # type: ignore[attr-defined]
+            return "an InitVar (decoding can't supply it)"
         if decorators is None and not _generated_init(cls):
             return "its own __init__"
     if callable(getattr(cls, "__post_init__", None)):
@@ -1158,6 +1247,11 @@ def _fits(
                 # instances that can't go in a Python set: only an empty one decodes
                 out.append((f"{shown} is empty ({elem[1]} isn't hashable)", f"size({x}) == 0"))
                 return out
+            # the set dedupes by the class's ==: distinct in CEL must mean unequal in Python
+            if owner is None or not _plain_equality(owner[0]) or _holds_a_set(elem[1], builder):
+                raise _Unchecked(f"{shown} is a set of {elem[1]}, whose == may differ from CEL's")
+        elif isinstance(elem, tuple) and elem[0] in ("list", "map"):
+            raise _Unchecked(f"{shown} is a set of collections, whose == may differ from CEL's")
         a, b = f"_d{depth}", f"_e{depth}"
         out.append(
             (f"{shown} has no duplicates (it is a set)", f"{x}.all({a}, {x}.exists_one({b}, {b} == {a}))")

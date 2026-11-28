@@ -6,7 +6,7 @@ import enum
 from typing import Annotated, Literal
 
 import pytest
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from celspresso import Env, RuleCheck, Spec
 
@@ -404,3 +404,73 @@ def test_patterns_pydantic_reads_differently_are_unverified() -> None:
         r = check(cls, rule)
         assert kinds(r) == ["unverified"], str(r)
         assert "as Unicode and CEL as ASCII" in str(r)
+
+
+def test_returns_constrains_a_true_false_rule_too() -> None:
+    class In(BaseModel):
+        x: int
+
+    r = Env(i=In).check_rule("i.x > 0", Spec(returns=Literal[True]))
+    assert [p.kind for p in r.problems] == ["violates"], str(r)
+    assert Env(i=In).check_rule("i.x > 0 || true", Spec(returns=Literal[True])).ok
+
+
+def test_a_set_of_structs_with_their_own_equality_is_unchecked() -> None:
+    @dataclasses.dataclass(frozen=True)
+    class Item:
+        a: int
+        b: int = dataclasses.field(compare=False)
+
+    class S(BaseModel):
+        items: frozenset[Item]
+
+    src = "S{items: [Item{a: 1, b: 1}, Item{a: 1, b: 2}]}"
+    r = Env(s=S).check_rule(src, Spec(returns=S, ensures={"two": "size(result.items) == 2"}))
+    assert not r.ok
+    assert "unverified" in [p.kind for p in r.problems], str(r)
+
+
+def test_a_parent_validator_loosens_what_its_children_assume() -> None:
+    class Inner(BaseModel):
+        x: int = Field(ge=0)
+
+    class Outer(BaseModel):
+        inner: Inner
+
+        @model_validator(mode="after")
+        def mut(self) -> "Outer":
+            self.inner.x = -5
+            return self
+
+    assert not Env(o=Outer).predicate("o.inner.x >= 0").always_true().proved
+
+    class Wrapped(BaseModel):
+        inner: Annotated[Inner, AfterValidator(lambda v: v)]
+
+    assert not Env(w=Wrapped).predicate("w.inner.x >= 0").always_true().proved
+
+
+def test_unvalidated_defaults_are_not_assumed() -> None:
+    class Bad(BaseModel):
+        x: int = Field(default=-1, ge=0)
+
+    class Good(BaseModel):
+        x: int = Field(default=1, ge=0)
+
+    class Checked(BaseModel):
+        x: int = Field(default=-1, ge=0, validate_default=True)
+
+    # the only counterexample is the default itself, which a witness (all fields given) can't be
+    assert not Env(d=Bad).predicate("d.x >= 0").always_true().proved
+    assert Env(d=Good).predicate("d.x >= 0").always_true().proved
+    assert Env(d=Checked).predicate("d.x >= 0").always_true().proved
+
+
+def test_a_dataclass_with_an_initvar_is_unchecked() -> None:
+    @dataclasses.dataclass
+    class WithInit:
+        a: int
+        b: dataclasses.InitVar[int]
+
+    r = Env(w=WithInit).check_rule("WithInit{a: 1}", Spec(returns=WithInit))
+    assert [p.kind for p in r.problems] == ["unverified"], str(r)
