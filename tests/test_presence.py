@@ -191,3 +191,72 @@ def test_declared_fields_still_must_be_given():
 def test_null_for_an_int_field_is_a_type_error(env):
     with pytest.raises(CelTypeError):
         env.compile("p.Msg{count: null}")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        [Field("d", T.date, presence="explicit")],
+        [Field("p", T.struct("p.Req"), presence="explicit")],
+    ],
+)
+def test_explicit_needs_a_type_with_a_default(fields):
+    # reading the unset field would be an evaluation error the prover can't see
+    req = Struct("p.Req", [Field("x", T.int)])
+    with pytest.raises(ValueError, match="explicit presence"):
+        Env(structs=[req, Struct("p.Bad", fields)])
+
+
+NODE = Struct(
+    "p.Node",
+    [Field("v", T.int, presence="explicit"), Field("next", T.struct("p.Node"), presence="explicit")],
+)
+DEEP = Struct(
+    "p.Deep",
+    [
+        Field("k", T.int, Constraints(ge=3), presence="explicit"),
+        Field("j", T.int, presence="implicit"),
+        Field("b", T.bytes, presence="explicit"),
+    ],
+)
+TOP = Struct("p.Top", [Field("sub", T.struct("p.Deep"), presence="explicit")])
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "p.Node{v: 1}.v == 1",
+        "p.Node{}.v == 0",
+        "!has(p.Node{}.next.next)",
+        "has(n.next) || n.next.v == 0",
+        "has(n.next) || !has(n.next.v)",
+        "has(n.next.next) || n.next.next.v == 0",
+        "(has(n.next) || has(k.next)) || n.next == k.next",
+        "has(t.sub) || t.sub.k == 0",
+        "has(t.sub) || t.sub.j == 0",
+        "has(t.sub) || !has(t.sub.k)",
+        "p.Node{} == p.Node{}",
+    ],
+)
+def test_recursive_and_nested_defaults_prove(src):
+    env = Env(structs=[NODE, DEEP, TOP], n=T.struct("p.Node"), k=T.struct("p.Node"), t=T.struct("p.Top"))
+    v = env.predicate(src).always_true()
+    assert v.status == Status.PROVED, v
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "has(n.next) || n.next.v == 1",
+        "!has(n.next.next.v)",
+        "n.next.next.v == 0",
+        "has(t.sub) || t.sub.k == 3",
+        "!has(t.sub) || t.sub.k >= 4",
+        "n == k",
+    ],
+)
+def test_recursive_and_nested_refutations_evaluate(src):
+    env = Env(structs=[NODE, DEEP, TOP], n=T.struct("p.Node"), k=T.struct("p.Node"), t=T.struct("p.Top"))
+    v = env.predicate(src).always_true()
+    assert v.status == Status.REFUTED, v
+    assert env.compile(src).evaluate(dict(v.counterexample)) is False

@@ -206,16 +206,22 @@ pub fn sym_eq(a: &Sym, b: &Sym) -> Option<Bool> {
             if n1 != n2 {
                 return Some(ff());
             }
-            let mut parts = Vec::new();
-            for (k, v) in f1 {
-                parts.push(sym_eq(v, f2.get(k)?)?);
-            }
-            // protobuf equality: a field set to its default differs from an unset one
+            // protobuf equality: an explicit field is equal when both are unset, or both
+            // set to equal values (an unset field's value doesn't matter)
             if s1.len() != s2.len() {
                 return None;
             }
-            for (k, b) in s1 {
-                parts.push(b.iff(s2.get(k)?));
+            let mut parts = Vec::new();
+            for (k, v) in f1 {
+                let eq = sym_eq(v, f2.get(k)?)?;
+                match s1.get(k) {
+                    Some(b1) => {
+                        let b2 = s2.get(k)?;
+                        parts.push(b1.iff(b2));
+                        parts.push(b1.implies(&eq));
+                    }
+                    None => parts.push(eq),
+                }
             }
             and(&parts.iter().collect::<Vec<_>>())
         }

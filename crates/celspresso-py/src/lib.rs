@@ -665,6 +665,18 @@ impl Core {
             }
             s.structs.insert(name.clone(), StructDecl { name, fields: fs, oneofs });
         }
+        // an unset explicit field reads as its default, so its type needs one
+        for sd in s.structs.values() {
+            for f in sd.fields.iter().filter(|f| f.presence == Presence::Explicit) {
+                if celspresso_eval::presence::default_value(&f.ty, &s).is_none() {
+                    return Err(PyValueError::new_err(format!(
+                        "{}.{}: a field of type {} can't have explicit presence: an unset field reads as its default, and \
+                         this type has none (a struct needs every declared field to be nullable)",
+                        sd.name, f.name, f.ty
+                    )));
+                }
+            }
+        }
         for (name, t, c) in vars {
             s.vars.insert(name.clone(), VarDecl { name, ty: type_from_py(&t)?, constraints: constraints_from_py(c.as_ref())? });
         }

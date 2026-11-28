@@ -398,8 +398,17 @@ About 18k calls at 190 rows.
 - proto2 custom defaults (`[default = -32]`): an unset field reads as its type's zero.
 - `null` inside a repeated or map field of wrappers, Timestamps or Durations is kept, where
   protobuf drops it (`[1, null]` stores `[1]`).
-- An unset `google.protobuf.Value` / `Any` field (typed `dyn`) has no default and errors.
+- `google.protobuf.Value` / `Any` fields are `dyn`: the schema rejects them as explicit fields,
+  and the conformance runner (which builds its schema directly) errors reading them unset.
+- A message nested more than 8 levels deep (a recursive one) is opaque below that, so a rule
+  reading that deep is UNKNOWN, with a misleading reason ("field selection on dyn values").
 - Struct names resolve against `Schema.container`; variable names don't, and Python can't
   set the container.
 - *Fix:* add per-field defaults; prune nulls on store; model JSON values; resolve idents.
 - *Found:* conformance proto2/proto3/wrappers/namespace failures after adding presence.
+
+### `x == null` on a nullable struct counts as a deep comparison
+When the struct (at any depth) has a field the subset can't compare, such as bytes,
+`ns == null` is rejected with "this comparison looks at every element and field".
+- *Fix:* treat a comparison with the `null` literal as a null check in the subset.
+- *Found:* review of field presence (may predate it).

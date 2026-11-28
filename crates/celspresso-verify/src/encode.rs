@@ -46,6 +46,10 @@ pub struct Encoder {
     /// Whether the answer depends on `dyn` values (from `Any`), which are opaque.
     reads_dyn: bool,
     fresh: u32,
+    /// Indices in `assumptions` that tie an unset explicit field to its default.
+    default_ties: BTreeSet<usize>,
+    /// How many structs `fresh` is inside (it stops at a recursive message).
+    fresh_depth: usize,
     /// The first date input, which later dates prefer to stay near (readable witnesses).
     first_date: Option<Int>,
     /// (haystack, needle, result, is_last) of every indexOf(s, t) / lastIndexOf(s, t), to relate them.
@@ -104,6 +108,8 @@ impl Encoder {
             unmodeled_builtins: BTreeSet::new(),
             reads_dyn: false,
             fresh: 0,
+            fresh_depth: 0,
+            default_ties: BTreeSet::new(),
             first_date: None,
             index_terms: Vec::new(),
             case_funcs: None,
@@ -133,6 +139,16 @@ impl Encoder {
     fn guard_since(&mut self, from: usize, guard: &Bool) {
         for a in &mut self.assumptions[from..] {
             *a = guard.implies(&*a);
+        }
+    }
+
+    /// Like `guard_since`, for a field's set bit: constraints apply only while the field
+    /// is set, but what its unset fields read as (`default_ties`) holds either way.
+    fn guard_constraints_since(&mut self, from: usize, has: &Bool) {
+        for (i, a) in self.assumptions.iter_mut().enumerate().skip(from) {
+            if !self.default_ties.contains(&i) {
+                *a = has.implies(&*a);
+            }
         }
     }
 
@@ -374,9 +390,10 @@ impl Encoder {
                     let has = Bool::new_const(format!("has({fpath})"));
                     let from = self.assumptions.len();
                     let v = self.mk_input(&f.ty, &fpath, Some(&f.constraints), depth + 1);
-                    self.guard_since(from, &has);
-                    if let Some(eq) = self.default_of(&f.ty, depth + 1).and_then(|d| sym_eq(&v, &d)) {
-                        self.assumptions.push(or(&[&has, &eq]));
+                    self.guard_constraints_since(from, &has);
+                    if let Some(unset) = self.is_default(&f.ty, &v) {
+                        self.default_ties.insert(self.assumptions.len());
+                        self.assumptions.push(or(&[&has, &unset]));
                     }
                     set.insert(f.name.clone(), has);
                     fields.insert(f.name.clone(), v);
@@ -397,25 +414,44 @@ impl Encoder {
     }
 
     /// The value of an unset field of type `t`: the zero value, an empty message, or
-    /// null. `None` past the nesting limit, or for a struct with a field that must be set.
-    fn default_of(&self, t: &CelType, depth: usize) -> Option<Sym> {
-        let CelType::Struct(name) = t else { return default_sym(t) };
+    /// null. Opaque past the nesting limit (a recursive message) or for a type with no
+    /// default, which the schema rejects for implicit and explicit fields.
+    fn default_of(&mut self, t: &CelType, depth: usize) -> Sym {
+        let CelType::Struct(name) = t else { return default_sym(t).unwrap_or_else(|| self.opaque(t)) };
+        let Some(sd) = self.schema.structs.get(name).cloned() else { return self.opaque(t) };
         if depth >= 8 {
-            return None;
+            return self.opaque(t);
         }
-        let sd = self.schema.structs.get(name)?;
         let mut fields = BTreeMap::new();
         let mut set = BTreeMap::new();
         for f in &sd.fields {
-            if f.presence == Presence::Declared && !matches!(f.ty, CelType::Nullable(_)) {
-                return None;
-            }
-            fields.insert(f.name.clone(), self.default_of(&f.ty, depth + 1)?);
+            fields.insert(f.name.clone(), self.default_of(&f.ty, depth + 1));
             if f.presence == Presence::Explicit {
                 set.insert(f.name.clone(), ff());
             }
         }
-        Some(Sym::Struct { name: name.clone(), fields, set })
+        Sym::Struct { name: name.clone(), fields, set }
+    }
+
+    /// That input `v` of type `t` holds the default an unset field reads as. A struct
+    /// needs only its own level: its explicit fields' values are tied to their defaults
+    /// by their own assumptions. `None` if `v` can't be compared (opaque past the limit).
+    fn is_default(&self, t: &CelType, v: &Sym) -> Option<Bool> {
+        match (t, v) {
+            (CelType::Struct(name), Sym::Struct { fields, set, .. }) => {
+                let sd = self.schema.structs.get(name)?;
+                let mut parts = Vec::new();
+                for f in &sd.fields {
+                    match set.get(&f.name) {
+                        Some(bit) => parts.push(bit.not()),
+                        None => parts.push(self.is_default(&f.ty, fields.get(&f.name)?)?),
+                    }
+                }
+                Some(and(&parts.iter().collect::<Vec<_>>()))
+            }
+            (CelType::Struct(_), _) => None,
+            _ => sym_eq(v, &default_sym(t)?),
+        }
     }
 
     /// `has(s.field)` on a struct value, by the field's presence.
@@ -544,6 +580,11 @@ impl Encoder {
                 let Some(sd) = self.schema.structs.get(name).cloned() else {
                     return self.opaque(ty);
                 };
+                // a recursive message would never end
+                if self.fresh_depth >= 8 {
+                    return self.opaque(ty);
+                }
+                self.fresh_depth += 1;
                 let mut fields = BTreeMap::new();
                 let mut set = BTreeMap::new();
                 for f in &sd.fields {
@@ -558,6 +599,7 @@ impl Encoder {
                     }
                     fields.insert(f.name.clone(), v);
                 }
+                self.fresh_depth -= 1;
                 Sym::Struct { name: name.clone(), fields, set }
             }
             _ => self.opaque(ty),
@@ -703,10 +745,10 @@ impl Encoder {
                 let mut set = BTreeMap::new();
                 for f in sd.iter().flat_map(|sd| &sd.fields) {
                     let d = match f.presence {
-                        Presence::Declared => default_sym(&f.ty),
+                        // a literal must set these (the subset checks); null if nullable
+                        Presence::Declared => default_sym(&f.ty).unwrap_or_else(|| self.opaque(&f.ty)),
                         _ => self.default_of(&f.ty, 0),
                     };
-                    let d = d.unwrap_or_else(|| self.fresh(&f.ty));
                     out.insert(f.name.clone(), d);
                     if f.presence == Presence::Explicit {
                         set.insert(f.name.clone(), ff());
@@ -721,7 +763,7 @@ impl Encoder {
                         if let Some((_, members)) = sd.oneof_of(name) {
                             for m in members.iter().filter(|m| *m != name) {
                                 let ty = sd.field(m).map(|f| f.ty.clone()).unwrap_or(CelType::Dyn);
-                                let d = self.default_of(&ty, 0).unwrap_or_else(|| self.fresh(&ty));
+                                let d = self.default_of(&ty, 0);
                                 out.insert(m.clone(), d);
                                 set.insert(m.clone(), ff());
                             }
@@ -1866,6 +1908,7 @@ fn default_sym(t: &CelType) -> Option<Sym> {
         CelType::String => Sym::Str(ZStr::from("")),
         CelType::Timestamp => Sym::Timestamp(Int::from_i64(0)),
         CelType::Duration => Sym::Duration(Int::from_i64(0)),
+        CelType::Double => Sym::Double(Float::from_f64(0.0)),
         CelType::Nullable(_) | CelType::Null => Sym::Null,
         CelType::Optional(t) => Sym::Optional { has: ff(), val: Box::new(default_sym(t)?) },
         CelType::List(e) => Sym::List { slots: vec![], elem: (**e).clone(), trunc: false },
