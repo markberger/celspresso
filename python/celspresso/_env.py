@@ -275,9 +275,14 @@ class Env:
             low, c = lower(spec, cons)
             return low, core_view(c)
 
-        structs = [
-            (n, [(f, *core(s, c)) for f, s, c in fields]) for n, fields in self._builder.structs.items()
-        ]
+        def struct_fields(name: str, fields: list[Any]) -> list[Any]:
+            # fields that code on the class may change after Pydantic checks them: their
+            # constraints can't be assumed of an instance
+            owner = self._builder.owners.get(name)
+            loose = _rewritten_fields(owner[0]) if owner is not None else frozenset()
+            return [(f, *core(s, None if loose is _ALL or f in loose else c)) for f, s, c in fields]
+
+        structs = [(n, struct_fields(n, fields)) for n, fields in self._builder.structs.items()]
         variables = [(n, *core(spec, cons)) for n, (spec, cons) in self._vars.items()]
         fns = [
             (
@@ -997,12 +1002,13 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def _validated_by(cls: Any) -> str | None:
-    """The validation code a class runs on construction, beyond its declared constraints."""
+def _validated_by(cls: Any, *, decorated: bool = True) -> str | None:
+    """The validation code a class runs on construction, beyond its declared constraints
+    (leaving out its validator decorators when not `decorated`)."""
     decorators = getattr(cls, "__pydantic_decorators__", None)
     if decorators is not None:  # a Pydantic model or Pydantic dataclass
         for kind in ("validators", "field_validators", "root_validators", "model_validators"):
-            if getattr(decorators, kind, None):
+            if decorated and getattr(decorators, kind, None):
                 return kind.replace("_", " ")
         config = getattr(cls, "model_config", None) or getattr(cls, "__pydantic_config__", None) or {}
         for key in (
@@ -1028,7 +1034,8 @@ def _validated_by(cls: Any) -> str | None:
             if cls.__init__ is not BaseModel.__init__:
                 return "its own __init__"
             for hook in ("__get_pydantic_core_schema__", "model_validate"):
-                if getattr(cls, hook).__func__ is not getattr(BaseModel, hook).__func__:
+                # static lookup: a hook may be a classmethod, staticmethod or plain function
+                if any(hook in vars(base) for base in cls.__mro__ if base not in BaseModel.__mro__):
                     return f"its own {hook}"
     if dataclasses.is_dataclass(cls):
         if any(not f.init for f in dataclasses.fields(cls)):
@@ -1038,6 +1045,39 @@ def _validated_by(cls: Any) -> str | None:
     if callable(getattr(cls, "__post_init__", None)):
         return "a __post_init__"
     return None
+
+
+class _AllFields(frozenset[str]):
+    """Every field of a class."""
+
+
+_ALL = _AllFields()
+
+
+def _rewritten_fields(cls: Any) -> frozenset[str]:
+    """The fields of `cls` whose stored value code on the class may change after Pydantic
+    checks the field's constraints (`_ALL` for every field): an after/wrap/plain field
+    validator, an after/wrap model validator, or a hook that runs on construction. A
+    before-validator runs before the checks, so it is left out."""
+    if _validated_by(cls, decorated=False) is not None:
+        return _ALL
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    if decorators is None:
+        return frozenset()
+    if getattr(decorators, "validators", None) or getattr(decorators, "root_validators", None):
+        return _ALL
+    names: set[str] = set()
+    for d in getattr(decorators, "field_validators", {}).values():
+        if getattr(d.info, "mode", "after") == "before":
+            continue
+        fields = tuple(getattr(d.info, "fields", ()))
+        if "*" in fields:
+            return _ALL
+        names.update(fields)
+    for d in getattr(decorators, "model_validators", {}).values():
+        if getattr(d.info, "mode", "after") != "before":
+            return _ALL
+    return frozenset(names)
 
 
 def _generated_init(cls: type) -> bool:
@@ -1074,6 +1114,14 @@ def _fits(
         if c.get("min_length", 0) > 1:
             raise _Unchecked(f"{shown} is a set with min_length (duplicates collapse)")
         # else the Python set would differ from the list the rule built (and was proved about)
+        elem = lower(spec, None)[0]
+        elem = elem[1] if isinstance(elem, tuple) and elem[0] == "list" else None
+        if isinstance(elem, tuple) and elem[0] == "struct":
+            owner = builder.owners.get(elem[1])
+            if owner is not None and getattr(owner[0], "__hash__", None) is None:
+                # instances that can't go in a Python set: only an empty one decodes
+                out.append((f"{shown} is empty ({elem[1]} isn't hashable)", f"size({x}) == 0"))
+                return out
         a, b = f"_d{depth}", f"_e{depth}"
         out.append(
             (f"{shown} has no duplicates (it is a set)", f"{x}.all({a}, {x}.exists_one({b}, {b} == {a}))")
@@ -1117,6 +1165,11 @@ def _fits(
             out.append((f"{shown} is one of {vals}", f"{x} in [{vals}]"))
         sizes()
         if "pattern" in c:
+            if not _ascii_safe(c["pattern"]):
+                raise _Unchecked(
+                    f"{shown} has pattern {c['pattern']!r}, where Pydantic reads \\d, \\w, \\s "
+                    "or \\b as Unicode and CEL as ASCII; spell out ASCII ranges such as [0-9]"
+                )
             pat = cel_literal(c["pattern"])
             out.append((f"{shown} matches {pat}", f"{x}.matches({pat})"))
         return out
@@ -1147,6 +1200,37 @@ def _fits(
         for f, fspec, fcons in builder.structs.get(name, []):
             out += _fits(f"{x}.{f}", f"{shown}.{f}", fspec, fcons, builder, (*seen, name), depth)
     return out
+
+
+def _ascii_safe(pattern: str) -> bool:
+    """Whether every string CEL's `matches` accepts for `pattern` also matches it in
+    Pydantic. CEL reads `\\d \\w \\s \\b` as ASCII and Pydantic as Unicode: a positive
+    class only grows, which keeps the answer, but a negated one (`\\D`, `[^\\d]`) or a word
+    boundary can turn a match into a non-match."""
+    depth, negated, i = 0, [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            nxt = pattern[i + 1]
+            if nxt in "bB" and depth == 0:
+                return False
+            if nxt.lower() in "dws" and (nxt.isupper() or any(negated)):
+                return False
+            i += 2
+            continue
+        if ch == "[":
+            depth += 1
+            neg = pattern.startswith("^", i + 1)
+            negated.append(neg)
+            i += 2 if neg else 1
+            if pattern.startswith("]", i):
+                i += 1  # a leading ] is a literal
+            continue
+        if ch == "]" and depth:
+            depth -= 1
+            negated.pop()
+        i += 1
+    return True
 
 
 def _joint_env(env: Env, other: Predicate | str) -> Env:

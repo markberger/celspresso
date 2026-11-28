@@ -112,7 +112,9 @@ class PydanticAdapter:
         # `data` is keyed by field name, not alias, and holds CEL values (an enum as its
         # value), so validate by name and leniently
         if _has_by_name():
-            return tp.model_validate(data, strict=False, by_name=True)
+            # by_alias off too: else a field whose alias is another field's name takes
+            # that field's value
+            return tp.model_validate(data, strict=False, by_alias=False, by_name=True)
         aliased = {}  # Pydantic < 2.11 has no by_name
         for name, value in data.items():
             info = tp.model_fields.get(name)
@@ -136,6 +138,12 @@ class DataclassAdapter:
         return ctx.struct(tp, build)
 
     def decode(self, tp: Any, data: dict[str, Any]) -> Any:
+        if getattr(tp, "__pydantic_validator__", None) is not None and _has_by_name():
+            # a Pydantic dataclass: validated like a model (by name, leniently), since
+            # calling it would apply strict mode and aliases to CEL values
+            import pydantic
+
+            return pydantic.TypeAdapter(tp).validate_python(data, strict=False, by_alias=False, by_name=True)
         init = {f.name for f in dataclasses.fields(tp) if f.init}
         try:
             return tp(**{k: v for k, v in data.items() if k in init})

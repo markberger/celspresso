@@ -156,14 +156,16 @@ def _key_of(key: Any) -> Any:
 # checked on a result a rule builds (so it can become a Python value), but never assumed
 # of inputs, and never reach the core: `multiple_of` (an int), `distinct` (a set:
 # duplicates collapse), `bool_is` (`Literal[True]`), and
-# `unchecked` (why a value can't be checked at all, e.g. a validator function).
-CHECK_ONLY = ("multiple_of", "distinct", "bool_is", "unchecked")
+# `unchecked` (why a value can't be checked at all, e.g. a validator function), and
+# `opaque` (code that may change the value after its constraints are checked, so none of
+# them can be assumed of it either).
+CHECK_ONLY = ("multiple_of", "distinct", "bool_is", "unchecked", "opaque")
 
 
 def core_view(cons: dict[str, Any] | None) -> dict[str, Any] | None:
     """`cons` as the core sees it: without the CHECK_ONLY keys, at every level."""
-    if not cons:
-        return cons
+    if not cons or "opaque" in cons:
+        return None
     out = {k: v for k, v in cons.items() if k not in CHECK_ONLY}
     for nested in ("items", "keys"):
         if isinstance(out.get(nested), dict):
@@ -731,6 +733,8 @@ def _metadata_constraints(metadata: Sequence[Any], cons: dict[str, Any], where: 
             cons["unchecked"] = f"multiple_of={mult!r}"
         if (why := _unmodelled(m)) is not None:
             cons["unchecked"] = why
+            if not _keeps_constraints(m):
+                cons["opaque"] = why
         # pydantic FieldInfo nested in Annotated[..., Field(...)]
         inner = getattr(m, "metadata", None)
         if isinstance(inner, list) and inner is not metadata:
@@ -771,6 +775,23 @@ def _unmodelled(m: Any) -> str | None:
         if getattr(m, t, None):
             return f"{t}={getattr(m, t)!r}"
     return None
+
+
+def _keeps_constraints(m: Any) -> bool:
+    """Whether the value Pydantic stores still meets the declared constraints after
+    metadata `m` runs: a before-validator or string transform runs before they are
+    checked, and a Predicate only rejects. An after-, wrap- or plain validator (or code
+    celspresso doesn't know) may change the value afterwards."""
+    if type(m).__name__ in ("BeforeValidator", "Predicate"):
+        return True
+    return (
+        any(getattr(m, t, None) for t in _STRING_TRANSFORMS)
+        and (
+            type(m).__module__,
+            type(m).__name__,
+        )
+        in _MODELLED
+    )
 
 
 def _from_units(units: int, places: int) -> decimal.Decimal:

@@ -273,3 +273,134 @@ def test_review_round_two_cases() -> None:
 
     assert check(Uniq, "Uniq{s: [Inner{k: 1}, Inner{k: 2}]}").ok
     assert "has no duplicates" in str(check(Uniq, "Uniq{s: [Inner{k: 1}, Inner{k: 1}]}"))
+
+
+def test_a_decode_never_swaps_fields_through_aliases() -> None:
+    import pydantic.dataclasses as pdc
+    from pydantic import AliasChoices
+
+    class Swap(BaseModel):
+        a: int = Field(alias="b")
+        b: int = Field(alias="a")
+
+    class Choice(BaseModel):
+        x: int = Field(validation_alias=AliasChoices("y", "z"))
+        y: int
+
+    @pdc.dataclass
+    class PSwap:
+        a: int = Field(alias="b")
+        b: int = Field(alias="a")
+
+    for cls, rule, want in [
+        (Swap, "Swap{a: 1, b: 2}", {"a": 1, "b": 2}),
+        (Choice, "Choice{x: 1, y: 2}", {"x": 1, "y": 2}),
+        (PSwap, "PSwap{a: 1, b: 2}", {"a": 1, "b": 2}),
+    ]:
+        env = Env(o=Order, structs=[cls])
+        assert env.check_rule(rule, Spec(returns=cls, examples=[({"o": {"total": 0}}, want)])).ok
+        got = env.compile(rule).evaluate({"o": {"total": 0}})
+        assert {k: getattr(got, k) for k in want} == want
+
+
+def test_pydantic_dataclasses_decode_like_models() -> None:
+    import pydantic.dataclasses as pdc
+
+    @pdc.dataclass(config=ConfigDict(strict=True))
+    class PStrict:
+        c: Color
+        s: frozenset[int]
+
+    @pdc.dataclass
+    class PAliased:
+        a: int = Field(alias="A")
+
+    env = Env(o=Order, structs=[PStrict, PAliased])
+    assert env.compile("PStrict{c: 'r', s: [1]}").evaluate({"o": {"total": 0}}) == PStrict(
+        c=Color.R, s=frozenset({1})
+    )
+    assert env.compile("PAliased{a: 1}").evaluate({"o": {"total": 0}}).a == 1
+
+
+def test_a_set_of_unhashable_structs_must_be_empty() -> None:
+    class Item(BaseModel):
+        k: int
+
+    class Bag(BaseModel):
+        s: frozenset[Item]
+
+    env = Env(o=Order, structs=[Bag, Item])
+    r = env.check_rule("Bag{s: [Item{k: 1}]}", Spec(returns=Bag))
+    assert kinds(r) == ["violates"]
+    assert "isn't hashable" in str(r)
+    assert env.check_rule("Bag{s: []}", Spec(returns=Bag)).ok
+
+
+def test_inputs_dont_assume_constraints_code_may_undo() -> None:
+    from pydantic import BeforeValidator, model_validator
+
+    class Hid(BaseModel):
+        n: Annotated[int, Field(le=5), AfterValidator(lambda v: v * 10)]
+        m: Annotated[int, Field(le=5), BeforeValidator(lambda v: v)]
+
+    env = Env(h=Hid)
+    assert not env.predicate("h.n <= 5").always_true().proved
+    assert env.compile("h.n").evaluate({"h": Hid(n=1, m=1)}) == 10
+    # a before-validator runs before the checks, so they still hold
+    assert env.predicate("h.m <= 5").always_true().proved
+
+    class Mut(BaseModel):
+        n: Annotated[int, Field(le=5)]
+        k: Annotated[int, Field(le=5)]
+
+        @model_validator(mode="after")
+        def bump(self) -> "Mut":
+            self.n = 99
+            return self
+
+    assert not Env(m=Mut).predicate("m.n <= 5").always_true().proved
+
+    class FieldV(BaseModel):
+        n: Annotated[int, Field(le=5)]
+        k: Annotated[int, Field(le=5)]
+
+        @field_validator("n")
+        @classmethod
+        def double(cls, v: int) -> int:
+            return v * 2
+
+    env = Env(f=FieldV)
+    assert not env.predicate("f.n <= 5").always_true().proved
+    assert env.predicate("f.k <= 5").always_true().proved
+
+
+def test_a_static_model_validate_is_unverified_not_a_crash() -> None:
+    class Odd(BaseModel):
+        n: int
+
+        @staticmethod
+        def model_validate(obj: object, **kw: object) -> "Odd":  # type: ignore[override]
+            return Odd.model_construct(n=1)
+
+    r = check(Odd, "Odd{n: 2}")
+    assert kinds(r) == ["unverified"]
+    assert "model_validate" in str(r)
+
+
+def test_patterns_pydantic_reads_differently_are_unverified() -> None:
+    class P(BaseModel):
+        pos: Annotated[str, Field(pattern=r"^[0-9]{3}\s[a-z]$")]
+
+    class N(BaseModel):
+        neg: Annotated[str, Field(pattern=r"^\S$")]
+
+    class C(BaseModel):
+        cls: Annotated[str, Field(pattern=r"^[^\s]$")]
+
+    # (\d and \w are refused in schema patterns already: as Unicode they are slow to solve)
+    # a positive class only grows under Unicode, so CEL's answer holds for Pydantic
+    assert check(P, "P{pos: '123 a'}").ok
+    for cls, rule in [(N, "N{neg: 'a'}"), (C, "C{cls: 'a'}")]:
+        r = check(cls, rule)
+        assert kinds(r) == ["unverified"], str(r)
+        assert "as Unicode and CEL as ASCII" in str(r)
