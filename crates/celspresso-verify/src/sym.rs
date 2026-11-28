@@ -35,9 +35,12 @@ pub enum Sym {
         elem: CelType,
         trunc: bool,
     },
+    /// A struct value. `set` holds the set bit of each explicit-presence field; while
+    /// it is false the field holds its default (for a nullable field: null).
     Struct {
         name: String,
         fields: BTreeMap<String, Sym>,
+        set: BTreeMap<String, Bool>,
     },
     /// `optional_type`: `val` is meaningful only when `has`.
     Optional {
@@ -199,13 +202,26 @@ pub fn sym_eq(a: &Sym, b: &Sym) -> Option<Bool> {
             and(&[&is_null.not(), &inner])
         }
         (Null, _) | (_, Null) => ff(),
-        (Struct { name: n1, fields: f1 }, Struct { name: n2, fields: f2 }) => {
+        (Struct { name: n1, fields: f1, set: s1 }, Struct { name: n2, fields: f2, set: s2 }) => {
             if n1 != n2 {
                 return Some(ff());
             }
+            // protobuf equality: an explicit field is equal when both are unset, or both
+            // set to equal values (an unset field's value doesn't matter)
+            if s1.len() != s2.len() {
+                return None;
+            }
             let mut parts = Vec::new();
             for (k, v) in f1 {
-                parts.push(sym_eq(v, f2.get(k)?)?);
+                let eq = sym_eq(v, f2.get(k)?)?;
+                match s1.get(k) {
+                    Some(b1) => {
+                        let b2 = s2.get(k)?;
+                        parts.push(b1.iff(b2));
+                        parts.push(b1.implies(&eq));
+                    }
+                    None => parts.push(eq),
+                }
             }
             and(&parts.iter().collect::<Vec<_>>())
         }
@@ -328,12 +344,16 @@ pub fn ite_sym(c: &Bool, a: &Sym, b: &Sym) -> Option<Sym> {
         (other, Nullable { is_null, inner }) => Nullable { is_null: and(&[&c.not(), is_null]), inner: Box::new(ite_sym(c, other, inner)?) },
         (Null, other) => Nullable { is_null: c.clone(), inner: Box::new(other.clone()) },
         (other, Null) => Nullable { is_null: c.not(), inner: Box::new(other.clone()) },
-        (Struct { name, fields: f1 }, Struct { fields: f2, .. }) => {
+        (Struct { name, fields: f1, set: s1 }, Struct { fields: f2, set: s2, .. }) => {
             let mut fields = BTreeMap::new();
             for (k, v) in f1 {
                 fields.insert(k.clone(), ite_sym(c, v, f2.get(k)?)?);
             }
-            Struct { name: name.clone(), fields }
+            let mut set = BTreeMap::new();
+            for (k, b) in s1 {
+                set.insert(k.clone(), c.ite(b, s2.get(k)?));
+            }
+            Struct { name: name.clone(), fields, set }
         }
         (Optional { has: h1, val: v1 }, Optional { has: h2, val: v2 }) => {
             Optional { has: c.ite(h1, h2), val: Box::new(ite_sym(c, v1, v2)?) }

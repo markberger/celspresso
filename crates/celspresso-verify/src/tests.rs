@@ -16,12 +16,18 @@ fn schema() -> Arc<Schema> {
         StructDecl {
             name: "User".into(),
             fields: vec![
-                FieldDecl { name: "age".into(), ty: CelType::Int, constraints: age },
-                FieldDecl { name: "roles".into(), ty: CelType::list(CelType::String), constraints: roles },
-                FieldDecl { name: "tier".into(), ty: CelType::String, constraints: tier },
-                FieldDecl { name: "nick".into(), ty: CelType::nullable(CelType::String), constraints: Default::default() },
-                FieldDecl { name: "born".into(), ty: CelType::Date, constraints: Default::default() },
+                FieldDecl { name: "age".into(), ty: CelType::Int, constraints: age, presence: Default::default() },
+                FieldDecl { name: "roles".into(), ty: CelType::list(CelType::String), constraints: roles, presence: Default::default() },
+                FieldDecl { name: "tier".into(), ty: CelType::String, constraints: tier, presence: Default::default() },
+                FieldDecl {
+                    name: "nick".into(),
+                    ty: CelType::nullable(CelType::String),
+                    constraints: Default::default(),
+                    presence: Default::default(),
+                },
+                FieldDecl { name: "born".into(), ty: CelType::Date, constraints: Default::default(), presence: Default::default() },
             ],
+            oneofs: vec![],
         },
     );
     for (n, t) in [
@@ -96,7 +102,42 @@ fn schema() -> Arc<Schema> {
     ] {
         s.vars.insert(n.into(), VarDecl { name: n.into(), ty: t, constraints: small.clone() });
     }
+    presence_structs(&mut s);
     Arc::new(s)
+}
+
+/// `p.Msg` (variable `pm`): implicit, explicit and oneof fields of every kind.
+fn presence_structs(s: &mut Schema) {
+    use celspresso_check::Presence::{Explicit, Implicit};
+    let f = |name: &str, ty: CelType, constraints: Constraints, presence| FieldDecl { name: name.into(), ty, constraints, presence };
+    let none = Constraints::default;
+    let small = || Constraints { max_length: Some(2), ..Default::default() };
+    s.structs.insert(
+        "p.Inner".into(),
+        StructDecl { name: "p.Inner".into(), fields: vec![f("n", CelType::Int, none(), Implicit)], oneofs: vec![] },
+    );
+    s.structs.insert(
+        "p.Msg".into(),
+        StructDecl {
+            name: "p.Msg".into(),
+            fields: vec![
+                f("count", CelType::Int, Constraints { ge: Some(0.0), ..Default::default() }, Implicit),
+                f("u", CelType::Uint, none(), Implicit),
+                f("flag", CelType::Bool, none(), Implicit),
+                f("name", CelType::String, none(), Implicit),
+                f("tags", CelType::list(CelType::String), small(), Implicit),
+                f("attrs", CelType::map(CelType::String, CelType::Int), small(), Implicit),
+                f("opt", CelType::Int, Constraints { ge: Some(5.0), ..Default::default() }, Explicit),
+                f("child", CelType::Struct("p.Inner".into()), none(), Explicit),
+                f("wrap", CelType::nullable(CelType::Int), none(), Explicit),
+                f("at", CelType::Timestamp, none(), Explicit),
+                f("a", CelType::String, none(), Explicit),
+                f("b", CelType::Int, none(), Explicit),
+            ],
+            oneofs: vec![("kind".into(), vec!["a".into(), "b".into()])],
+        },
+    );
+    s.vars.insert("pm".into(), VarDecl { name: "pm".into(), ty: CelType::Struct("p.Msg".into()), constraints: none() });
 }
 
 fn c(src: &str) -> CheckedExpr {
@@ -665,4 +706,64 @@ fn math_greatest_and_least() {
         Status::Unknown(r) => assert!(r.contains("'math.greatest'") && !r.contains("ensures") && r.contains("doesn't model"), "{r}"),
         st => panic!("{st:?}"),
     }
+}
+
+#[track_caller]
+fn refuted_for_real(src: &str) {
+    let w = refuted(src);
+    let got = celspresso_eval::evaluate(&c(src), &w, &NoFunctions, celspresso_eval::Limits::default());
+    assert!(matches!(got, Ok(Value::Bool(false))), "{src}: witness {w:?} evaluates to {got:?}");
+}
+
+#[test]
+fn implicit_presence_is_nonzero() {
+    proved("has(pm.count) == (pm.count != 0)");
+    proved("has(pm.u) == (pm.u != 0u)");
+    proved("has(pm.flag) == pm.flag");
+    proved("has(pm.name) == (pm.name != '')");
+    proved("has(pm.tags) == (size(pm.tags) > 0)");
+    proved("has(pm.attrs) == (size(pm.attrs) > 0)");
+    proved("pm.?count.orValue(0) == pm.count");
+    proved("pm.count >= 0");
+    refuted_for_real("has(pm.count)");
+    refuted_for_real("!has(pm.attrs)");
+}
+
+#[test]
+fn explicit_fields_read_as_defaults_when_unset() {
+    proved("!has(pm.opt) || pm.opt >= 5");
+    proved("has(pm.opt) || pm.opt == 0");
+    proved("has(pm.child) || pm.child.n == 0");
+    proved("has(pm.child) || pm.child == p.Inner{}");
+    proved("has(pm.wrap) == (pm.wrap != null)");
+    proved("has(pm.at) || pm.at == timestamp(0)");
+    proved("pm.?opt.orValue(5) >= 5");
+    proved("pm.?child.hasValue() == has(pm.child)");
+    refuted_for_real("pm.opt >= 5");
+    refuted_for_real("!has(pm.child)");
+    refuted_for_real("has(pm.wrap)");
+    refuted_for_real("!has(pm.at)");
+}
+
+#[test]
+fn oneof_members_exclude_each_other() {
+    proved("!(has(pm.a) && has(pm.b))");
+    refuted_for_real("!has(pm.b)");
+    proved("has(p.Msg{a: 'x', b: 1}.b) && !has(p.Msg{a: 'x', b: 1}.a)");
+    proved("p.Msg{a: 'x', b: 1}.a == ''");
+    proved("has(p.Msg{b: 1, a: 'x'}.a)");
+}
+
+#[test]
+fn literals_and_protobuf_equality() {
+    proved("p.Msg{} == p.Msg{count: 0, name: '', tags: []}");
+    proved("p.Msg{} != p.Msg{opt: 0}");
+    proved("p.Msg{} != p.Msg{child: p.Inner{}}");
+    proved("!has(p.Msg{wrap: null}.wrap) && has(p.Msg{wrap: 0}.wrap)");
+    proved("p.Msg{count: x}.count == x");
+    proved("has(p.Msg{count: x}.count) == (x != 0)");
+    proved("has(p.Msg{opt: x}.opt)");
+    proved("p.Msg{}.child.n == 0");
+    refuted_for_real("pm == p.Msg{}");
+    refuted_for_real("pm != p.Msg{opt: 7}");
 }

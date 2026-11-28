@@ -129,7 +129,7 @@ def test_reader_mistakes() -> None:
 
 
 def test_core_rejects_readers_for_unknown_fields() -> None:
-    structs = [("S", [("a", "int", None)])]
+    structs = [("S", [("a", "int", None, None)], [])]
     with pytest.raises(ValueError, match="unknown struct 'X'"):
         _celspresso.Core(structs, [], [], [], {"X": ["a"]})
     with pytest.raises(ValueError, match=r"unknown field 'S\.b'"):

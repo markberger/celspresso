@@ -11,13 +11,13 @@
 use celspresso_check::{check, check_unchecked, CelType, Schema, VarDecl};
 use celspresso_eval::{evaluate, Key, Limits, NoFunctions, Value};
 use celspresso_syntax::parse;
-use prost_reflect::{DescriptorPool, DynamicMessage, MapKey, Value as PV};
+use prost_reflect::{DynamicMessage, MapKey, Value as PV};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cel_spec.bin"));
+mod proto;
 
 enum Outcome {
     Pass,
@@ -35,8 +35,7 @@ fn main() {
     let data = manifest.join("../../third_party/cel-spec/tests/simple/testdata");
     let baseline_path = manifest.join("passing.txt");
 
-    let pool = DescriptorPool::decode(DESCRIPTORS).expect("descriptor set");
-    let file_desc = pool.get_message_by_name("cel.expr.conformance.test.SimpleTestFile").unwrap();
+    let file_desc = proto::pool().get_message_by_name("cel.expr.conformance.test.SimpleTestFile").unwrap();
 
     let mut files: Vec<PathBuf> = std::fs::read_dir(&data)
         .unwrap_or_else(|_| panic!("{} missing; run `git submodule update --init`", data.display()))
@@ -176,14 +175,16 @@ fn run_test(t: &DynamicMessage) -> Outcome {
     if boolean(t, "disable_macros") {
         return Outcome::Skip("disable_macros".into());
     }
-    if !string(t, "container").is_empty() {
-        return Outcome::Skip("container".into());
+    if !string(t, "container").is_empty() && list(t, "type_env").iter().any(|d| string(d, "name").contains('.')) {
+        return Outcome::Skip("variables qualified by the container".into());
     }
     if t.has_field_by_name("unknown") || t.has_field_by_name("any_unknowns") {
         return Outcome::Skip("unknowns (partial evaluation)".into());
     }
 
     let mut schema = Schema::with_stdlib();
+    schema.container = string(t, "container");
+    proto::declare_messages(&mut schema);
     for decl in list(t, "type_env") {
         let name = string(&decl, "name");
         if let Some(ident) = msg(&decl, "ident") {
@@ -379,16 +380,10 @@ fn value(m: &DynamicMessage) -> Result<Value, String> {
     } else if has("object_value") {
         let any = msg(m, "object_value").unwrap();
         let url = string(&any, "type_url");
-        let short = url.rsplit('/').next().unwrap_or(&url);
-        if short == "google.protobuf.Duration" || short == "google.protobuf.Timestamp" {
-            let Some(PV::Bytes(b)) = any.get_field_by_name("value").map(|c| c.into_owned()) else {
-                return Err("Any without value".into());
-            };
-            let (secs, nanos) = seconds_nanos(&b)?;
-            let ns = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
-            return Ok(if short.ends_with("Duration") { Value::Duration(ns) } else { Value::Timestamp(ns) });
-        }
-        return Err(format!("object values ({}) are not supported", short.replace("cel.expr.conformance.", "")));
+        let Some(PV::Bytes(b)) = any.get_field_by_name("value").map(|c| c.into_owned()) else {
+            return Err("Any without value".into());
+        };
+        return proto::any_value(&url, &b);
     } else {
         return Err("empty value".into());
     })
@@ -432,12 +427,9 @@ fn cel_type(t: &DynamicMessage) -> Result<CelType, String> {
             Some(PV::EnumNumber(1)) => return Err("google.protobuf.Any is not supported".into()),
             _ => return Err("unknown well-known type".into()),
         }
-    } else if has("message_type") && string(t, "message_type") == "google.protobuf.Duration" {
-        CelType::Duration
-    } else if has("message_type") && string(t, "message_type") == "google.protobuf.Timestamp" {
-        CelType::Timestamp
     } else if has("message_type") {
-        return Err(format!("message types ({}) are not supported", string(t, "message_type")));
+        let name = string(t, "message_type");
+        return proto::message_type(&name).ok_or_else(|| format!("message type {name} is not supported"));
     } else if has("abstract_type") {
         let a = msg(t, "abstract_type").unwrap();
         let params: Vec<CelType> = match a.get_field_by_name("parameter_types").map(|c| c.into_owned()) {
@@ -459,34 +451,6 @@ fn cel_type(t: &DynamicMessage) -> Result<CelType, String> {
     } else {
         return Err("unsupported type kind".into());
     })
-}
-
-/// Decode the wire bytes of a `google.protobuf.Duration` / `Timestamp`: fields
-/// 1 (int64 seconds) and 2 (int32 nanos), both varints.
-fn seconds_nanos(mut b: &[u8]) -> Result<(i64, i32), String> {
-    fn varint(b: &mut &[u8]) -> Result<u64, String> {
-        let mut out = 0u64;
-        for shift in (0..64).step_by(7) {
-            let (&byte, rest) = b.split_first().ok_or("truncated varint")?;
-            *b = rest;
-            out |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Ok(out);
-            }
-        }
-        Err("varint too long".into())
-    }
-    let (mut secs, mut nanos) = (0i64, 0i32);
-    while !b.is_empty() {
-        let tag = varint(&mut b)?;
-        let v = varint(&mut b)?;
-        match tag {
-            0x08 => secs = v as i64,
-            0x10 => nanos = v as i64 as i32,
-            _ => return Err(format!("unexpected field tag {tag}")),
-        }
-    }
-    Ok((secs, nanos))
 }
 
 // -- DynamicMessage helpers -------------------------------------------------------

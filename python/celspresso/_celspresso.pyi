@@ -1,6 +1,6 @@
 """Native core (Rust). Private: use the `celspresso` package API instead."""
 
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 TypeSpec: TypeAlias = Any
 Constraints: TypeAlias = dict[str, Any] | None
@@ -41,7 +41,13 @@ _ContractSpec = tuple[list[str], str | None, bool, list[tuple[list[Any], bool, A
 class Core:
     def __init__(
         self,
-        structs: list[tuple[str, list[tuple[str, TypeSpec, Constraints]]]],
+        structs: list[
+            tuple[
+                str,
+                list[tuple[str, TypeSpec, Constraints, Literal["declared", "implicit", "explicit"] | None]],
+                list[tuple[str, list[str]]],
+            ]
+        ],
         vars: list[tuple[str, TypeSpec, Constraints]],
         functions: list[tuple[str, str, bool, list[TypeSpec], TypeSpec, _ContractSpec | None]],
         defs: list[tuple[str, str, list[tuple[str, TypeSpec]] | None]],

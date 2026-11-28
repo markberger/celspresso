@@ -7,7 +7,7 @@
 //! see `benchmarks/bench_strings.py` and TECH_DEBT.md ("The subset leaves out ...").
 
 use crate::sizes::{is_collection, Sizes};
-use celspresso_check::{display_fn, is_builtin, CelType, CheckedExpr, Reference, Schema};
+use celspresso_check::{display_fn, is_builtin, CelType, CheckedExpr, Presence, Reference, Schema};
 use celspresso_syntax::ast::{ops, Expr, ExprKind, Literal};
 use celspresso_syntax::Span;
 
@@ -429,8 +429,12 @@ fn violations_in(c: &CheckedExpr, check_sizes: bool) -> Vec<(String, Span)> {
 fn unset_fields(c: &CheckedExpr, e: &Expr) -> Option<String> {
     let ExprKind::Struct { type_name, fields } = &e.kind else { return None };
     let decl = c.schema.structs.get(type_name)?;
-    let missing: Vec<String> =
-        decl.fields.iter().filter(|f| !fields.iter().any(|(n, _)| n == &f.name)).map(|f| format!("'{}'", f.name)).collect();
+    let missing: Vec<String> = decl
+        .fields
+        .iter()
+        .filter(|f| f.presence == Presence::Declared && !fields.iter().any(|(n, _)| n == &f.name))
+        .map(|f| format!("'{}'", f.name))
+        .collect();
     if missing.is_empty() {
         return None;
     }
@@ -525,9 +529,14 @@ mod tests {
     fn checked(src: &str) -> CheckedExpr {
         let mut s = Schema::with_stdlib();
         let max = |m: u64| Constraints { max_length: Some(m), ..Default::default() };
-        let tags = FieldDecl { name: "tags".into(), ty: CelType::list(CelType::String), constraints: Default::default() };
-        let id = FieldDecl { name: "id".into(), ty: CelType::Int, constraints: Default::default() };
-        s.structs.insert("O".into(), StructDecl { name: "O".into(), fields: vec![id, tags] });
+        let tags = FieldDecl {
+            name: "tags".into(),
+            ty: CelType::list(CelType::String),
+            constraints: Default::default(),
+            presence: Default::default(),
+        };
+        let id = FieldDecl { name: "id".into(), ty: CelType::Int, constraints: Default::default(), presence: Default::default() };
+        s.structs.insert("O".into(), StructDecl { name: "O".into(), fields: vec![id, tags], oneofs: vec![] });
         for (n, t, c) in [
             ("s", CelType::String, Default::default()),
             ("n", CelType::Int, Default::default()),

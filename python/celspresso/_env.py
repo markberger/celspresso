@@ -306,7 +306,18 @@ class Env:
             fl = _ALL if name in tainted else loose.get(name, frozenset())
             return [(f, *core(s, None if fl is _ALL or f in fl else c)) for f, s, c in fields]  # type: ignore[operator]
 
-        structs = [(n, struct_fields(n, fields)) for n, fields in self._builder.structs.items()]
+        def presence_of(name: str, fields: list[Any]) -> list[Any]:
+            ps = self._builder.presence.get(name, {})
+            return [(*f, ps.get(f[0])) for f in fields]
+
+        structs = [
+            (
+                n,
+                presence_of(n, struct_fields(n, fields)),
+                [(o, list(ms)) for o, ms in self._builder.oneofs.get(n, ())],
+            )
+            for n, fields in self._builder.structs.items()
+        ]
         variables = [(n, *core(spec, cons)) for n, (spec, cons) in self._vars.items()]
         fns = [
             (

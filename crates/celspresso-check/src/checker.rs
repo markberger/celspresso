@@ -714,7 +714,8 @@ fn dotted(e: &Expr) -> Option<(String, &str)> {
     }
 }
 
-/// Turn `math.greatest(x)` (a receiver call on the identifier chain `math`) into a
+/// Resolve struct literal names against the container, and turn `math.greatest(x)`
+/// (a receiver call on the identifier chain `math`) into a
 /// global call of the function `math.greatest`, when that function is declared and
 /// the chain's root is not a variable or comprehension local.
 fn resolve_namespaces(e: &mut Expr, schema: &Schema, bound: &mut Vec<String>) {
@@ -741,7 +742,12 @@ fn resolve_namespaces(e: &mut Expr, schema: &Schema, bound: &mut Vec<String>) {
             resolve_namespaces(k, schema, bound);
             resolve_namespaces(v, schema, bound);
         }),
-        ExprKind::Struct { fields, .. } => fields.iter_mut().for_each(|(_, v)| resolve_namespaces(v, schema, bound)),
+        ExprKind::Struct { type_name, fields } => {
+            if let Some(full) = schema.resolve_struct(type_name) {
+                *type_name = full;
+            }
+            fields.iter_mut().for_each(|(_, v)| resolve_namespaces(v, schema, bound))
+        }
         ExprKind::Comprehension(c) => {
             resolve_namespaces(&mut c.iter_range, schema, bound);
             resolve_namespaces(&mut c.accu_init, schema, bound);
